@@ -18,24 +18,22 @@ Contains
         Use mpi_f08
         Use str_fmt, Only : startTimer, stopTimer, FormattedMemSize
         Use mpi_utils, Only : BroadcastD_dp
+        Use env_var, Only : GetEnvLogical
         Implicit None
-        External :: DSYEV
 
-        Integer :: mype, npes, ierr, lwork, liwork
+        Integer :: mype, npes, ierr
         Integer :: nconf, ncsf, nccj, max_ndcs
-        Integer :: iconf_neq, iconf, ndi, ncsfi, ic1, n1, n2, i1, i2, j, k, ifail, jtt
+        Integer :: iconf_neq, iconf, ndi, ncsfi, ic1, i1, i2, j, nd_m, nd_m1
         Integer :: jp
         Integer :: an_id, nnd, num_done, sender, iconf_neq_task, iconf_neq_rcvd, ncsfi_rcvd, ndi_rcvd
         Integer :: header(2)
-        Integer, Allocatable, Dimension(:) :: idet1, idet2, first_iconf_for_neq, dispatch_order, iwork
+        Integer, Allocatable, Dimension(:) :: idet1, idet2, first_iconf_for_neq, dispatch_order, ncsf_exp
         Integer, Parameter :: send_tag = 2001, return_tag = 2002, data_tag = 2003
         Type(MPI_STATUS) :: status
         Type(MPI_Datatype) :: mpi_type_real
+        Logical :: do_check
 
-        Real(dp) :: tj
-        Real(dp), Allocatable :: zz(:,:), de(:), dd(:), pack_buf(:)
-        Real(dp), Dimension(4) :: realtmp
-        Real(dp), Parameter :: limint32 = 2147483647.d0
+        Real(dp), Allocatable :: vec(:,:)
 
 
         Type :: t_eigvec_buf
@@ -81,11 +79,41 @@ Contains
             End If
         End Do
 
+        ! kCSF=2: expected number of CSFs per class, Ncsf = Nd(M=J) - Nd(M=J+1),
+        ! counted on master (configuration arrays Nc0, Nvc, Nip, Nq are not broadcast yet)
+        Allocate(ncsf_exp(nconf_neq))
+        ncsf_exp = 0
+        If (kCSF == 2) Then
+            If (mype == 0) Then
+                Do iconf_neq = 1, nconf_neq
+                    iconf = first_iconf_for_neq(iconf_neq)
+                    nd_m  = count_dets(iconf, mj)
+                    nd_m1 = count_dets(iconf, mj+2)
+                    If (nd_m /= ndc_neq(iconf_neq)) Then
+                        Write(*,'(4X,A,I0,A,I0,A,I0)') 'ERROR: jbasis: Iconf=', iconf, ' has Ndi=', &
+                            ndc_neq(iconf_neq), ' but counting gives ', nd_m
+                        Call MPI_ABORT(MPI_COMM_WORLD, 1, ierr)
+                    End If
+                    ncsf_exp(iconf_neq) = nd_m - nd_m1
+                End Do
+            End If
+            Call MPI_Bcast(ncsf_exp, nconf_neq, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
+        End If
+        do_check = GetEnvLogical('CONF_CSF_J2_CHECK', .false.)
+
         If (mype == 0) Then
             Call startTimer(start_time)
             strfmt = '(/4x,"Calculating matrix J**2")'
             Write(*,strfmt)
             Write(11,strfmt)
+            If (kCSF == 2) Then
+                strfmt = '(4x,"J**2 solver: DSYEVX, lowest Ncsf+1 eigenpairs per class (kCSF=2)")'
+            Else
+                strfmt = '(4x,"J**2 solver: DSYEVD, full spectrum (kCSF=1)")'
+            End If
+            Write(*,strfmt)
+            Write(11,strfmt)
+            If (do_check) Write(*,'(4x,A)') 'CONF_CSF_J2_CHECK set: printing orthonormality and J**2 residual per class'
             Open(unit=18, file='CSF.LOG', status='UNKNOWN')
             strfmt = '(6x,"Iconf_neq",3x,"Iconf",4x,"Ndi",5x,"Ncsfi",5x,"Core")'
             Write(18,strfmt)
@@ -141,61 +169,13 @@ Contains
                 iconf_neq = dispatch_order(i1)
                 iconf = first_iconf_for_neq(iconf_neq)
                 ndi   = ndc_neq(iconf_neq)
-                Allocate(zz(ndi,ndi), de(ndi))
-                zz = 0.d0
-                n1 = mdc(iconf)+1
-                n2 = n1+ndi-1
-                Call build_j2(n1, n2, ndi, idet1, idet2, zz)
-                If (ndi > 0) Then
-                    Allocate(iwork(3+5*ndi))
-                    Call DSYEVD('V','U',ndi,zz,ndi,de,realtmp,-1,iwork,-1,ifail)
-                    If (ifail == 0 .and. realtmp(1) <= limint32) Then
-                        lwork = Nint(realtmp(1))
-                        liwork = iwork(1)
-                        deallocate(iwork)
-                        Allocate(dd(lwork), iwork(liwork))
-                        Call DSYEVD('V','U',ndi,zz,ndi,de,dd,lwork,iwork,liwork,ifail)
-                        Deallocate(dd,iwork)
-                    Else
-                        Write(*,'(4X,A,I0,A,I0,A,F12.0,A)') 'WARNING: Core ', mype, &
-                        ' uses DSYEV. DSYEVD for Ndi=', ndi, &
-                        ' requires LWORK ', realtmp(1), ' That exceeds 32-bit limit.'
-                        Call DSYEV('V','U',ndi,zz,ndi,de,realtmp,-1,ifail)
-                        lwork = Nint(realtmp(1))
-                        Allocate(dd(lwork))
-                        Call DSYEV('V','U',ndi,zz,ndi,de,dd,lwork,ifail)
-                        Deallocate(dd)   
-                    End If
-                    If (ifail /= 0) Then
-                        Write(*,*) mype, ' core: Solver failed with ifail =', ifail
-                        Call MPI_ABORT(MPI_COMM_WORLD, 1, ierr)
-                    End If 
-                End If
-                ncsfi = 0
-                Do i2 = 1, ndi
-                    tj  = 0.5d0*(dsqrt(1.d0+de(i2))-1.d0)
-                    jtt = 2*tj+0.0001
-                    If (dabs(2*tj-jtt) > 1.d-7) Then
-                        Write(*,'(/2x,a/2x,a,f16.8,/2x,2(2x,a,i3))') &
-                            '*** Value of j in jbasis is wrong ***','J=',tj,'Configuration:',iconf,'Core',mype
-                        Call MPI_ABORT(MPI_COMM_WORLD, 1, ierr)
-                    End If
-                    If (jtt == mj) ncsfi = ncsfi + 1
-                End Do
+                Call solve_j2(iconf_neq, iconf, ndi, ncsf_exp(iconf_neq), idet1, idet2, mype, do_check, ncsfi, vec)
                 ndcs(iconf_neq) = ncsfi
                 If (ncsfi > 0) Then
                     Allocate(eigvec_bufs(iconf_neq)%data(ndi * ncsfi))
-                    k = 0
-                    Do i2 = 1, ndi
-                        tj  = 0.5d0*(dsqrt(1.d0+de(i2))-1.d0)
-                        jtt = 2*tj+0.0001
-                        If (jtt == mj) Then
-                            k = k + 1
-                            eigvec_bufs(iconf_neq)%data((k-1)*ndi+1:k*ndi) = zz(1:ndi,i2)
-                        End If
-                    End Do
+                    eigvec_bufs(iconf_neq)%data = Reshape(vec, [ndi*ncsfi])
                 End If
-                Deallocate(de, zz)
+                Deallocate(vec)
                 Write(18,strfmt) iconf_neq, iconf, ndi, ncsfi, mype
                 work_done = work_done + int(ndi, int64)**3
                 Do While (work_done * 10 >= jp * total_work .and. jp < 10)
@@ -257,65 +237,15 @@ Contains
                     If (iconf_neq_task == -1) Exit
                     iconf = first_iconf_for_neq(iconf_neq_task)
                     ndi   = ndc_neq(iconf_neq_task)
-                    Allocate(zz(ndi,ndi), de(ndi))
-                    zz = 0.d0
-                    n1 = mdc(iconf)+1
-                    n2 = n1+ndi-1
-                    Call build_j2(n1, n2, ndi, idet1, idet2, zz)
-                    If (ndi > 0) Then
-                        Allocate(iwork(3+5*ndi))
-                        Call DSYEVD('V','U',ndi,zz,ndi,de,realtmp,-1,iwork,-1,ifail)
-                        If (ifail == 0 .and. realtmp(1) <= limint32) Then
-                            lwork = Nint(realtmp(1))
-                            liwork = iwork(1)
-                            deallocate(iwork)
-                            Allocate(dd(lwork), iwork(liwork))
-                            Call DSYEVD('V','U',ndi,zz,ndi,de,dd,lwork,iwork,liwork,ifail)
-                            Deallocate(dd,iwork)
-                        Else
-                            Write(*,'(4X,A,I0,A,I0,A,F12.0,A)') 'WARNING: Core ', mype, &
-                            ' uses DSYEV. DSYEVD for Ndi=', ndi, &
-                            ' requires LWORK ', realtmp(1), ' That exceeds 32-bit limit.'
-                            Call DSYEV('V','U',ndi,zz,ndi,de,realtmp,-1,ifail)
-                            lwork = Nint(realtmp(1))
-                            Allocate(dd(lwork))
-                            Call DSYEV('V','U',ndi,zz,ndi,de,dd,lwork,ifail)
-                            Deallocate(dd)   
-                        End If
-                        If (ifail /= 0) Then
-                            Write(*,*) mype, ' core: Solver failed with ifail =', ifail
-                            Call MPI_ABORT(MPI_COMM_WORLD, 1, ierr)
-                        End If 
-                    End If
-                    ncsfi = 0
-                    Do i1 = 1, ndi
-                        tj  = 0.5d0*(dsqrt(1.d0+de(i1))-1.d0)
-                        jtt = 2*tj+0.0001
-                        If (dabs(2*tj-jtt) > 1.d-7) Then
-                            Write(*,'(/2x,a/2x,a,f16.8,/2x,2(2x,a,i3))') &
-                                '*** Value of j in jbasis is wrong ***','J=',tj,'Configuration:',iconf,'Core',mype
-                            Call MPI_ABORT(MPI_COMM_WORLD, 1, ierr)
-                        End If
-                        If (jtt == mj) ncsfi = ncsfi + 1
-                    End Do
+                    Call solve_j2(iconf_neq_task, iconf, ndi, ncsf_exp(iconf_neq_task), idet1, idet2, mype, &
+                                  do_check, ncsfi, vec)
                     header(1) = iconf_neq_task
                     header(2) = ncsfi
                     Call MPI_SEND(header, 2, MPI_INTEGER, 0, return_tag, MPI_COMM_WORLD, ierr)
                     If (ncsfi > 0) Then
-                        Allocate(pack_buf(ndi * ncsfi))
-                        k = 0
-                        Do i1 = 1, ndi
-                            tj  = 0.5d0*(dsqrt(1.d0+de(i1))-1.d0)
-                            jtt = 2*tj+0.0001
-                            If (jtt == mj) Then
-                                k = k + 1
-                                pack_buf((k-1)*ndi+1:k*ndi) = zz(1:ndi,i1)
-                            End If
-                        End Do
-                        Call MPI_SEND(pack_buf, ndi*ncsfi, MPI_DOUBLE_PRECISION, 0, data_tag, MPI_COMM_WORLD, ierr)
-                        Deallocate(pack_buf)
+                        Call MPI_SEND(vec, ndi*ncsfi, MPI_DOUBLE_PRECISION, 0, data_tag, MPI_COMM_WORLD, ierr)
                     End If
-                    Deallocate(de, zz)
+                    Deallocate(vec)
                 End Do
             End If
         End If
@@ -396,7 +326,7 @@ Contains
             End If
         End If
 
-        Deallocate(first_iconf_for_neq, idet1, idet2)
+        Deallocate(first_iconf_for_neq, ncsf_exp, idet1, idet2)
 
         If (mype == 0) Then
             Call stopTimer(start_time, timeStr)
@@ -405,6 +335,201 @@ Contains
         End If
 
     End Subroutine jbasis
+
+    Subroutine solve_j2(iconf_neq, iconf, ndi, ncsf_expected, idet1, idet2, mype, do_check, ncsfi, vec)
+        ! Eigenvectors of J**2 with J=Jm for one class of nonequivalent configurations
+        ! (representative iconf), returned in vec(ndi,ncsfi).
+        ! kCSF=1: full spectrum by DSYEVD (DSYEV if LWORK exceeds the 32-bit limit)
+        ! kCSF=2: lowest ncsf_expected+1 eigenpairs by DSYEVX; Z is separate from A,
+        !         the extra eigenvalue checks the gap above J=Jm
+        Use mpi_f08
+        Implicit None
+        Integer, Intent(In)  :: iconf_neq, iconf, ndi, ncsf_expected, mype
+        Integer, Allocatable, Intent(InOut) :: idet1(:), idet2(:)
+        Logical, Intent(In)  :: do_check
+        Integer, Intent(Out) :: ncsfi
+        Real(dp), Allocatable, Intent(Out) :: vec(:,:)
+
+        External :: DSYEV, DSYEVD, DSYEVX, DGEMM
+        Real(dp), External :: DLAMCH
+        Integer :: n1, n2, i1, k, ifail, jtt, lwork, liwork, nev, nfound, ierr
+        Integer, Allocatable :: iwork(:), ifl(:)
+        Real(dp) :: tj, lam0, lam1, abstol, vl, vu, err_orth, err_res
+        Real(dp), Allocatable :: zz(:,:), de(:), dd(:), z(:,:), s(:,:)
+        Real(dp), Dimension(4) :: realtmp
+        Real(dp), Parameter :: limint32 = 2147483647.d0
+
+        n1 = mdc(iconf)+1
+        n2 = n1+ndi-1
+        lam0 = Real(mj*(mj+2), dp)          ! 4J(J+1) for J=Jm: build_j2 works in units of 2j, 2m
+        lam1 = Real((mj+2)*(mj+4), dp)      ! next eigenvalue allowed in the M=Jm sector
+
+        If (kCSF == 2) Then
+            ncsfi = ncsf_expected
+            Allocate(vec(ndi,ncsfi))
+            If (ncsfi == 0) Return
+            Allocate(zz(ndi,ndi))
+            zz = 0.d0
+            Call build_j2(n1, n2, ndi, idet1, idet2, zz)
+            nev = Min(ncsfi+1, ndi)
+            Allocate(de(ndi), z(ndi,nev), iwork(5*ndi), ifl(ndi))
+            abstol = 2.d0*DLAMCH('S')
+            vl = 0.d0
+            vu = 0.d0
+            Call DSYEVX('V','I','U',ndi,zz,ndi,vl,vu,1,nev,abstol,nfound,de,z,ndi,realtmp,-1,iwork,ifl,ifail)
+            lwork = Nint(realtmp(1))
+            Allocate(dd(lwork))
+            Call DSYEVX('V','I','U',ndi,zz,ndi,vl,vu,1,nev,abstol,nfound,de,z,ndi,dd,lwork,iwork,ifl,ifail)
+            Deallocate(dd, iwork, ifl)
+            If (ifail /= 0 .or. nfound /= nev) Then
+                Write(*,'(4X,A,I0,A,I0,A,I0,A,I0)') 'ERROR: Core ', mype, ' DSYEVX failed for Iconf=', iconf, &
+                    ', info=', ifail, ', eigenpairs found ', nfound
+                Call MPI_ABORT(MPI_COMM_WORLD, 1, ierr)
+            End If
+            Do i1 = 1, ncsfi
+                If (dabs(de(i1)-lam0) > 1.d-6*Max(1.d0,lam0)) Then
+                    Write(*,'(4X,A,I0,A,I0,A,F16.8,A,F12.4)') 'ERROR: Core ', mype, ' Iconf=', iconf, &
+                        ': eigenvalue of 4J**2 ', de(i1), ' expected ', lam0
+                    Call MPI_ABORT(MPI_COMM_WORLD, 1, ierr)
+                End If
+            End Do
+            If (nev > ncsfi) Then
+                If (de(nev) < 0.5d0*(lam0+lam1)) Then
+                    Write(*,'(4X,A,I0,A,I0,A,I0,A)') 'ERROR: Core ', mype, ' Iconf=', iconf, &
+                        ': more than ', ncsfi, ' states with J=Jm'
+                    Call MPI_ABORT(MPI_COMM_WORLD, 1, ierr)
+                End If
+            End If
+            vec = z(:,1:ncsfi)
+            Deallocate(z)
+        Else
+            Allocate(zz(ndi,ndi), de(ndi))
+            zz = 0.d0
+            Call build_j2(n1, n2, ndi, idet1, idet2, zz)
+            If (ndi > 0) Then
+                Allocate(iwork(3+5*ndi))
+                Call DSYEVD('V','U',ndi,zz,ndi,de,realtmp,-1,iwork,-1,ifail)
+                If (ifail == 0 .and. realtmp(1) <= limint32) Then
+                    lwork = Nint(realtmp(1))
+                    liwork = iwork(1)
+                    deallocate(iwork)
+                    Allocate(dd(lwork), iwork(liwork))
+                    Call DSYEVD('V','U',ndi,zz,ndi,de,dd,lwork,iwork,liwork,ifail)
+                    Deallocate(dd,iwork)
+                Else
+                    Deallocate(iwork)
+                    Write(*,'(4X,A,I0,A,I0,A,F12.0,A)') 'WARNING: Core ', mype, &
+                    ' uses DSYEV. DSYEVD for Ndi=', ndi, &
+                    ' requires LWORK ', realtmp(1), ' That exceeds 32-bit limit.'
+                    Call DSYEV('V','U',ndi,zz,ndi,de,realtmp,-1,ifail)
+                    lwork = Nint(realtmp(1))
+                    Allocate(dd(lwork))
+                    Call DSYEV('V','U',ndi,zz,ndi,de,dd,lwork,ifail)
+                    Deallocate(dd)
+                End If
+                If (ifail /= 0) Then
+                    Write(*,*) mype, ' core: Solver failed with ifail =', ifail
+                    Call MPI_ABORT(MPI_COMM_WORLD, 1, ierr)
+                End If
+            End If
+            ncsfi = 0
+            Do i1 = 1, ndi
+                tj  = 0.5d0*(dsqrt(1.d0+de(i1))-1.d0)
+                jtt = 2*tj+0.0001
+                If (dabs(2*tj-jtt) > 1.d-7) Then
+                    Write(*,'(/2x,a/2x,a,f16.8,/2x,2(2x,a,i3))') &
+                        '*** Value of j in jbasis is wrong ***','J=',tj,'Configuration:',iconf,'Core',mype
+                    Call MPI_ABORT(MPI_COMM_WORLD, 1, ierr)
+                End If
+                If (jtt == mj) ncsfi = ncsfi + 1
+            End Do
+            Allocate(vec(ndi,ncsfi))
+            k = 0
+            Do i1 = 1, ndi
+                tj  = 0.5d0*(dsqrt(1.d0+de(i1))-1.d0)
+                jtt = 2*tj+0.0001
+                If (jtt == mj) Then
+                    k = k + 1
+                    vec(1:ndi,k) = zz(1:ndi,i1)
+                End If
+            End Do
+        End If
+
+        ! Orthonormality of the returned vectors (always for kCSF=2);
+        ! with CONF_CSF_J2_CHECK also the residual |4J**2 v - lam0 v|, from a rebuilt J**2 block
+        If (ncsfi > 0 .and. (kCSF == 2 .or. do_check)) Then
+            Allocate(s(ncsfi,ncsfi))
+            Call DGEMM('T','N',ncsfi,ncsfi,ndi,1.d0,vec,ndi,vec,ndi,0.d0,s,ncsfi)
+            Do i1 = 1, ncsfi
+                s(i1,i1) = s(i1,i1) - 1.d0
+            End Do
+            err_orth = Maxval(Abs(s))
+            Deallocate(s)
+            If (do_check) Then
+                zz = 0.d0
+                Call build_j2(n1, n2, ndi, idet1, idet2, zz)
+                Allocate(s(ndi,ncsfi))
+                s = vec
+                Call DGEMM('N','N',ndi,ncsfi,ndi,1.d0,zz,ndi,vec,ndi,-lam0,s,ndi)
+                err_res = Maxval(Abs(s))
+                Deallocate(s)
+                Write(*,'(4X,A,I0,A,I0,A,I0,A,I0,2(A,ES9.2))') 'J**2 check: Iconf_neq=', iconf_neq, &
+                    ' Ndi=', ndi, ' Ncsfi=', ncsfi, ' core ', mype, ' orth=', err_orth, ' resid=', err_res
+            Else If (err_orth > 1.d-10) Then
+                Write(*,'(4X,A,I0,A,I0,A,ES9.2)') 'WARNING: Core ', mype, ' Iconf=', iconf, &
+                    ': CSF vectors not orthonormal, max|V^T V - 1| =', err_orth
+            End If
+        End If
+        Deallocate(zz, de)
+    End Subroutine solve_j2
+
+    Integer Function count_dets(iconf, m2)
+        ! Number of determinants of configuration iconf with 2M = m2: coefficient of t**m2 in
+        ! prod_k e_{q_k}(t**(-2j_k), t**(-2j_k+2), ..., t**(2j_k)), e_q = elementary symmetric polynomial
+        Implicit None
+        Integer, Intent(In) :: iconf, m2
+
+        Integer :: nii, tj, q, mmax, qmax, k, mo, ms, is
+        Integer(Kind=int64), Allocatable :: tot(:), new(:), sub(:,:)
+
+        mmax = 0
+        Do nii = Nc0(iconf)+1, Nc0(iconf)+Nvc(iconf)
+            mmax = mmax + Nq(nii)*Jj(Nip(nii))
+        End Do
+        Allocate(tot(-mmax:mmax), new(-mmax:mmax))
+        tot = 0
+        tot(0) = 1
+        Do nii = Nc0(iconf)+1, Nc0(iconf)+Nvc(iconf)
+            tj = Jj(Nip(nii))
+            q  = Nq(nii)
+            qmax = q*tj
+            ! sub(k,ms): number of k-subsets of {-tj,...,tj} (step 2) with sum ms
+            Allocate(sub(0:q,-qmax:qmax))
+            sub = 0
+            sub(0,0) = 1
+            Do mo = -tj, tj, 2
+                Do k = q, 1, -1
+                    Do ms = -qmax, qmax
+                        If (ms-mo < -qmax .or. ms-mo > qmax) Cycle
+                        sub(k,ms) = sub(k,ms) + sub(k-1,ms-mo)
+                    End Do
+                End Do
+            End Do
+            new = 0
+            Do is = -mmax, mmax
+                If (tot(is) == 0) Cycle
+                Do ms = -qmax, qmax
+                    If (sub(q,ms) == 0 .or. Abs(is+ms) > mmax) Cycle
+                    new(is+ms) = new(is+ms) + tot(is)*sub(q,ms)
+                End Do
+            End Do
+            tot = new
+            Deallocate(sub)
+        End Do
+        count_dets = 0
+        If (Abs(m2) <= mmax) count_dets = Int(tot(m2))
+        Deallocate(tot, new)
+    End Function count_dets
 
     Subroutine build_j2(n1, n2, ndi, idet1, idet2, zz)
         Implicit None
