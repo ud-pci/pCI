@@ -3,6 +3,7 @@ Module csf
     Use conf_variables
     Use determinants, Only : Rspq
     Use formj2, Only : Plj
+    Use wigner, Only : FJ3
 
     Implicit None
 
@@ -79,11 +80,11 @@ Contains
             End If
         End Do
 
-        ! kCSF=2: expected number of CSFs per class, Ncsf = Nd(M=J) - Nd(M=J+1),
+        ! kCSF=2,3: expected number of CSFs per class, Ncsf = Nd(M=J) - Nd(M=J+1),
         ! counted on master (configuration arrays Nc0, Nvc, Nip, Nq are not broadcast yet)
         Allocate(ncsf_exp(nconf_neq))
         ncsf_exp = 0
-        If (kCSF == 2) Then
+        If (kCSF >= 2) Then
             If (mype == 0) Then
                 Do iconf_neq = 1, nconf_neq
                     iconf = first_iconf_for_neq(iconf_neq)
@@ -106,7 +107,9 @@ Contains
             strfmt = '(/4x,"Calculating matrix J**2")'
             Write(*,strfmt)
             Write(11,strfmt)
-            If (kCSF == 2) Then
+            If (kCSF == 3) Then
+                strfmt = '(4x,"CSFs: subshell states coupled with Clebsch-Gordan coefficients (kCSF=3)")'
+            Else If (kCSF == 2) Then
                 strfmt = '(4x,"J**2 solver: DSYEVX, lowest Ncsf+1 eigenpairs per class (kCSF=2)")'
             Else
                 strfmt = '(4x,"J**2 solver: DSYEVD, full spectrum (kCSF=1)")'
@@ -342,6 +345,8 @@ Contains
         ! kCSF=1: full spectrum by DSYEVD (DSYEV if LWORK exceeds the 32-bit limit)
         ! kCSF=2: lowest ncsf_expected+1 eigenpairs by DSYEVX; Z is separate from A,
         !         the extra eigenvalue checks the gap above J=Jm
+        ! kCSF=3: no diagonalization in the full M space; subshell states coupled with
+        !         Clebsch-Gordan coefficients (couple_csf)
         Use mpi_f08
         Implicit None
         Integer, Intent(In)  :: iconf_neq, iconf, ndi, ncsf_expected, mype
@@ -352,7 +357,7 @@ Contains
 
         External :: DSYEV, DSYEVD, DSYEVX, DGEMM
         Real(dp), External :: DLAMCH
-        Integer :: n1, n2, i1, k, ifail, jtt, lwork, liwork, nev, nfound, ierr
+        Integer :: n1, n2, i1, k, ifail, jtt, lwork, liwork, nev, nfound, ierr, info
         Integer, Allocatable :: iwork(:), ifl(:)
         Real(dp) :: tj, lam0, lam1, abstol, vl, vu, err_orth, err_res
         Real(dp), Allocatable :: zz(:,:), de(:), dd(:), z(:,:), s(:,:)
@@ -364,7 +369,17 @@ Contains
         lam0 = Real(mj*(mj+2), dp)          ! 4J(J+1) for J=Jm: build_j2 works in units of 2j, 2m
         lam1 = Real((mj+2)*(mj+4), dp)      ! next eigenvalue allowed in the M=Jm sector
 
-        If (kCSF == 2) Then
+        If (kCSF == 3) Then
+            ncsfi = ncsf_expected
+            Allocate(vec(ndi,ncsfi))
+            If (ncsfi == 0) Return
+            Call couple_csf(n1, ndi, ncsfi, vec, info)
+            If (info /= 0) Then
+                Write(*,'(4X,A,I0,A,I0,A,I0)') 'ERROR: Core ', mype, ' couple_csf failed for Iconf=', iconf, &
+                    ', info=', info
+                Call MPI_ABORT(MPI_COMM_WORLD, 1, ierr)
+            End If
+        Else If (kCSF == 2) Then
             ncsfi = ncsf_expected
             Allocate(vec(ndi,ncsfi))
             If (ncsfi == 0) Return
@@ -455,9 +470,9 @@ Contains
             End Do
         End If
 
-        ! Orthonormality of the returned vectors (always for kCSF=2);
+        ! Orthonormality of the returned vectors (always for kCSF=2,3);
         ! with CONF_CSF_J2_CHECK also the residual |4J**2 v - lam0 v|, from a rebuilt J**2 block
-        If (ncsfi > 0 .and. (kCSF == 2 .or. do_check)) Then
+        If (ncsfi > 0 .and. (kCSF >= 2 .or. do_check)) Then
             Allocate(s(ncsfi,ncsfi))
             Call DGEMM('T','N',ncsfi,ncsfi,ndi,1.d0,vec,ndi,vec,ndi,0.d0,s,ncsfi)
             Do i1 = 1, ncsfi
@@ -466,6 +481,7 @@ Contains
             err_orth = Maxval(Abs(s))
             Deallocate(s)
             If (do_check) Then
+                If (.not. Allocated(zz)) Allocate(zz(ndi,ndi))
                 zz = 0.d0
                 Call build_j2(n1, n2, ndi, idet1, idet2, zz)
                 Allocate(s(ndi,ncsfi))
@@ -480,8 +496,296 @@ Contains
                     ': CSF vectors not orthonormal, max|V^T V - 1| =', err_orth
             End If
         End If
-        Deallocate(zz, de)
+        If (Allocated(zz)) Deallocate(zz)
+        If (Allocated(de)) Deallocate(de)
     End Subroutine solve_j2
+
+    Subroutine couple_csf(n1, ndi, ncsfi, vec, info)
+        ! kCSF=3: the ncsfi CSFs (J=M=Jm) of the class whose determinants are Iarr(:,n1:n1+ndi-1),
+        ! built without diagonalization in the full M space:
+        ! 1) subshell states |alpha J_k M_k>: null space of J+ in the M_k=J_k sector of each open
+        !    subshell, then lowered with J- (Condon-Shortley phases);
+        ! 2) coupling tree X_1=J_1, X_k in X_{k-1} x J_k, X_s=Jm:
+        !    C(D,path) = sign(D) prod_k c_k(d_k) prod_{k>=2} <X_{k-1} mu_{k-1}; J_k M_k | X_k mu_k>,
+        !    sign(D) = sign of the permutation from the order in Iarr to subshell order, ascending m.
+        ! Angular momenta in units of 1/2. Subshells are ordered as they first appear in Iarr(:,n1).
+        ! info = 1: number of coupling paths differs from ncsfi; info = 2: wrong subshell null space.
+        Implicit None
+        Integer, Intent(In)   :: n1, ndi, ncsfi
+        Real(dp), Intent(Out) :: vec(ndi,ncsfi)
+        Integer, Intent(Out)  :: info
+
+        Type :: t_subshell
+            Integer :: tj, q, nsub, nst, j2max
+            Integer, Allocatable  :: smask(:), sm2(:), idx(:), stj2(:)  ! subsets of m as bit masks, their 2M,
+                                                                     ! index of a mask, 2J of each state
+            Real(dp), Allocatable :: c(:,:)                         ! c(s,st) = <subset s|state st, M=sm2(s)>
+        End Type
+        Type(t_subshell), Allocatable :: sh(:)
+
+        Integer :: ns, iq, i, k, n, p, ip, it, ntri, npath, nx, nm, mu, mk, ind, ninv
+        Integer :: shl(Ne), mask(Ne), key(Ne), t3(3)
+        Integer, Allocatable :: sk(:,:), mkn(:,:), mun(:,:), sgn(:), jrem(:)
+        Integer, Allocatable :: pst(:,:), px(:,:), ptri(:,:), tri(:,:), toff(:), cur_st(:), cur_x(:)
+        Real(dp), Allocatable :: cgpool(:)
+        Real(dp) :: val, x1, x2, x3, y1, y2
+
+        info = 0
+        vec = 0.d0
+
+        ! Open subshells of the class and their occupations
+        ns = 0
+        Do iq = 1, Ne
+            i = Nh(Iarr(iq,n1))
+            If (Any(shl(1:ns) == i)) Cycle
+            ns = ns + 1
+            shl(ns) = i
+        End Do
+        Allocate(sh(ns))
+        Do k = 1, ns
+            sh(k)%tj = Jj(shl(k))
+            sh(k)%q  = Count(Nh(Iarr(1:Ne,n1)) == shl(k))
+            Call subshell_states(sh(k))
+            If (info /= 0) Return
+        End Do
+
+        ! Per determinant: subset index and 2M of each subshell, partial sums mu_k, permutation sign
+        Allocate(sk(ns,ndi), mkn(ns,ndi), mun(ns,ndi), sgn(ndi))
+        Do n = 1, ndi
+            mask(1:ns) = 0
+            Do iq = 1, Ne
+                i = Iarr(iq,n1+n-1)
+                k = Findloc(shl(1:ns), Nh(i), 1)
+                p = (Jz(i)+sh(k)%tj)/2
+                mask(k) = Ibset(mask(k), p)
+                key(iq) = k*64 + p
+            End Do
+            ninv = 0
+            Do iq = 1, Ne-1
+                ninv = ninv + Count(key(iq+1:Ne) < key(iq))
+            End Do
+            sgn(n) = 1 - 2*Mod(ninv,2)
+            mu = 0
+            Do k = 1, ns
+                sk(k,n)  = sh(k)%idx(mask(k))
+                mkn(k,n) = sh(k)%sm2(sk(k,n))
+                mu = mu + mkn(k,n)
+                mun(k,n) = mu
+            End Do
+        End Do
+
+        ! Coupling paths (state of each subshell, intermediate X_k), pruned by |X_k - Jm| <= sum of later J
+        Allocate(jrem(0:ns))
+        jrem(ns) = 0
+        Do k = ns, 1, -1
+            jrem(k-1) = jrem(k) + sh(k)%j2max
+        End Do
+        Allocate(pst(ns,ncsfi), px(ns,ncsfi), cur_st(ns), cur_x(ns))
+        npath = 0
+        Call walk(1, 0)
+        If (npath /= ncsfi) Then
+            info = 1
+            Return
+        End If
+
+        ! Clebsch-Gordan tables, one per distinct (X_{k-1}, J_k, X_k), over (mu_{k-1}, M_k)
+        Allocate(ptri(2:ns,ncsfi), tri(3,Max(1,(ns-1)*ncsfi)), toff(Max(1,(ns-1)*ncsfi)+1))
+        ntri = 0
+        Do ip = 1, ncsfi
+            Do k = 2, ns
+                t3 = [px(k-1,ip), sh(k)%stj2(pst(k,ip)), px(k,ip)]
+                it = 0
+                Do i = 1, ntri
+                    If (All(tri(:,i) == t3)) Then
+                        it = i
+                        Exit
+                    End If
+                End Do
+                If (it == 0) Then
+                    ntri = ntri + 1
+                    tri(:,ntri) = t3
+                    it = ntri
+                End If
+                ptri(k,ip) = it
+            End Do
+        End Do
+        toff(1) = 0
+        Do it = 1, ntri
+            toff(it+1) = toff(it) + (tri(1,it)+1)*(tri(2,it)+1)
+        End Do
+        Allocate(cgpool(Max(1,toff(ntri+1))))
+        Do it = 1, ntri
+            nx = tri(1,it)
+            nm = tri(2,it)
+            x1 = 0.5d0*nx
+            x2 = 0.5d0*nm
+            x3 = 0.5d0*tri(3,it)
+            Do mu = -nx, nx, 2
+                Do mk = -nm, nm, 2
+                    y1 = 0.5d0*mu
+                    y2 = 0.5d0*mk
+                    ind = toff(it) + ((mu+nx)/2)*(nm+1) + (mk+nm)/2 + 1
+                    cgpool(ind) = (1 - 2*Modulo((nx-nm+mu+mk)/2, 2)) * Sqrt(2.d0*x3+1.d0) * &
+                                  FJ3(x1, x2, x3, y1, y2, -y1-y2)
+                End Do
+            End Do
+        End Do
+
+        ! CSF coefficients
+        Do ip = 1, ncsfi
+            Do n = 1, ndi
+                val = sgn(n) * sh(1)%c(sk(1,n),pst(1,ip))
+                Do k = 2, ns
+                    If (val == 0.d0) Exit
+                    it = ptri(k,ip)
+                    nx = tri(1,it)
+                    nm = tri(2,it)
+                    mk = mkn(k,n)
+                    mu = mun(k-1,n)
+                    If (Abs(mk) > nm .or. Abs(mu) > nx) Then
+                        val = 0.d0
+                        Exit
+                    End If
+                    ind = toff(it) + ((mu+nx)/2)*(nm+1) + (mk+nm)/2 + 1
+                    val = val * sh(k)%c(sk(k,n),pst(k,ip)) * cgpool(ind)
+                End Do
+                vec(n,ip) = val
+            End Do
+        End Do
+
+    Contains
+
+        Recursive Subroutine walk(k, xprev)
+            Integer, Intent(In) :: k, xprev
+            Integer :: st, x, xlo, xhi
+            Do st = 1, sh(k)%nst
+                If (k == 1) Then
+                    xlo = sh(k)%stj2(st)
+                    xhi = xlo
+                Else
+                    xlo = Abs(xprev-sh(k)%stj2(st))
+                    xhi = xprev+sh(k)%stj2(st)
+                End If
+                Do x = xlo, xhi, 2
+                    If (Abs(x-mj) > jrem(k)) Cycle
+                    cur_st(k) = st
+                    cur_x(k)  = x
+                    If (k == ns) Then
+                        npath = npath + 1
+                        If (npath <= ncsfi) Then
+                            pst(:,npath) = cur_st
+                            px(:,npath)  = cur_x
+                        End If
+                    Else
+                        Call walk(k+1, x)
+                    End If
+                End Do
+            End Do
+        End Subroutine walk
+
+        Subroutine subshell_states(b)
+            ! All states |alpha J M> of j^q (2j = b%tj, q = b%q) over the q-subsets of m = -j..j
+            Type(t_subshell), Intent(InOut) :: b
+            External :: DSYEV
+            Integer :: np, msk, s, s2, pp, j2, m2, mc, mult, ntop, nup, st, i1, i2, lwork, ifail
+            Integer, Allocatable :: top(:), up(:)
+            Real(dp), Allocatable :: bm(:,:), a(:,:), w(:), work(:)
+            Real(dp) :: tmp(1), cnorm
+
+            np = b%tj + 1
+            Allocate(b%idx(0:2**np-1))
+            b%idx = 0
+            b%nsub = 0
+            Do msk = 0, 2**np-1
+                If (Popcnt(msk) /= b%q) Cycle
+                b%nsub = b%nsub + 1
+                b%idx(msk) = b%nsub
+            End Do
+            Allocate(b%smask(b%nsub), b%sm2(b%nsub))
+            Do msk = 0, 2**np-1
+                s = b%idx(msk)
+                If (s == 0) Cycle
+                b%smask(s) = msk
+                b%sm2(s) = 0
+                Do pp = 0, np-1
+                    If (Btest(msk,pp)) b%sm2(s) = b%sm2(s) + 2*pp - b%tj
+                End Do
+            End Do
+            b%j2max = Maxval(b%sm2)
+            b%nst = 0
+            Do j2 = b%j2max, Mod(b%j2max,2), -2
+                b%nst = b%nst + Count(b%sm2 == j2) - Count(b%sm2 == j2+2)
+            End Do
+            Allocate(b%stj2(b%nst), b%c(b%nsub,b%nst))
+            b%c = 0.d0
+
+            st = 0
+            Do j2 = b%j2max, Mod(b%j2max,2), -2
+                ntop = Count(b%sm2 == j2)
+                nup  = Count(b%sm2 == j2+2)
+                mult = ntop - nup
+                If (mult == 0) Cycle
+                top = Pack([(s, s=1,b%nsub)], b%sm2 == j2)
+                Allocate(a(ntop,ntop), w(ntop))
+                If (nup == 0) Then
+                    a = 0.d0
+                    Do i1 = 1, ntop
+                        a(i1,i1) = 1.d0
+                    End Do
+                Else
+                    ! highest-weight states: null space of J+ from M=J to M=J+1, from B^T B
+                    up = Pack([(s, s=1,b%nsub)], b%sm2 == j2+2)
+                    Allocate(bm(nup,ntop))
+                    bm = 0.d0
+                    Do i1 = 1, ntop
+                        msk = b%smask(top(i1))
+                        Do pp = 0, np-2
+                            If (.not. Btest(msk,pp) .or. Btest(msk,pp+1)) Cycle
+                            m2 = 2*pp - b%tj
+                            s2 = b%idx(Ibclr(Ibset(msk,pp+1),pp))
+                            i2 = Findloc(up, s2, 1)
+                            bm(i2,i1) = bm(i2,i1) + 0.5d0*Sqrt(Real(b%tj*(b%tj+2)-m2*(m2+2), dp))
+                        End Do
+                    End Do
+                    a = Matmul(Transpose(bm), bm)
+                    Deallocate(bm)
+                    Call DSYEV('V','U',ntop,a,ntop,w,tmp,-1,ifail)
+                    lwork = Nint(tmp(1))
+                    Allocate(work(lwork))
+                    Call DSYEV('V','U',ntop,a,ntop,w,work,lwork,ifail)
+                    Deallocate(work)
+                    If (ifail /= 0 .or. w(mult) > 1.d-8) info = 2
+                    If (mult < ntop) Then
+                        If (w(mult+1) < 1.d-8) info = 2
+                    End If
+                    If (info /= 0) Return
+                End If
+                Do i1 = 1, mult
+                    st = st + 1
+                    b%stj2(st) = j2
+                    b%c(top,st) = a(:,i1)
+                    ! lowering: |J M-1> = J-|J M> / sqrt(J(J+1)-M(M-1))
+                    Do mc = j2, -j2+2, -2
+                        cnorm = 0.5d0*Sqrt(Real(j2*(j2+2)-mc*(mc-2), dp))
+                        Do s = 1, b%nsub
+                            If (b%sm2(s) /= mc) Cycle
+                            If (b%c(s,st) == 0.d0) Cycle
+                            msk = b%smask(s)
+                            Do pp = 1, np-1
+                                If (.not. Btest(msk,pp) .or. Btest(msk,pp-1)) Cycle
+                                m2 = 2*pp - b%tj
+                                s2 = b%idx(Ibclr(Ibset(msk,pp-1),pp))
+                                b%c(s2,st) = b%c(s2,st) + &
+                                    0.5d0*Sqrt(Real(b%tj*(b%tj+2)-m2*(m2-2), dp))*b%c(s,st)/cnorm
+                            End Do
+                        End Do
+                    End Do
+                End Do
+                Deallocate(a, w)
+            End Do
+        End Subroutine subshell_states
+
+    End Subroutine couple_csf
 
     Integer Function count_dets(iconf, m2)
         ! Number of determinants of configuration iconf with 2M = m2: coefficient of t**m2 in

@@ -384,7 +384,8 @@ Contains
         ! ksym=0 - CSFs will not be used
         ! ksym=1 - CSFs will be used
         ! ksym=2 - CSFs will be used, J**2 eigenvectors by partial diagonalization (DSYEVX)
-        Write( 6,'(/4X,"kCSF = (0-do not use CSFs, 1-use CSFs, 2-use CSFs, partial J**2) ",I1)') kCSF
+        ! ksym=3 - CSFs will be used, built from subshell states coupled with Clebsch-Gordan coefficients
+        Write( 6,'(/4X,"kCSF = (0-no CSFs, 1-CSFs, 2-CSFs partial J**2, 3-CSFs subshell+CG) ",I1)') kCSF
 
         ! Read configurations from file CONF.INP
         Call ReadConfigurations

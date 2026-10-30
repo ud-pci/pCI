@@ -156,7 +156,7 @@ Module conf_init
             '#KXIJ=    # write CONF.XIJ every N Davidson iterations (default 10)',      &
             '#KWeights=# 0=do not write CONF.WGT, 1=write (default 0)',                 &
             '#MaxNd0=  # initial Davidson approximation size (default 3000)',           &
-            '#kCSF=    # 0=determinants, 1=CSF basis, 2=CSF basis, partial J**2 (default 0)']
+            '#kCSF=    # 0=dets, 1=CSF J**2 diag, 2=CSF partial J**2, 3=CSF subshell+CG (default 0)']
 
         Open(unit=99, file='ci.in', status='OLD', iostat=err_stat)
         If (err_stat /= 0) Call WriteSkeleton('ci.in', skeleton)
