@@ -4,14 +4,22 @@ Module csf
     Use determinants, Only : Rspq
     Use formj2, Only : Plj
     Use wigner, Only : FJ3
+    Use mpi_f08, Only : MPI_Win, MPI_Comm
 
     Implicit None
 
     Private
 
-    Public :: jbasis_init, jbasis, nonequiv_conf, formh_sym, unsym, reorder_det, idif
+    Public :: jbasis_init, jbasis, nonequiv_conf, formh_sym, unsym, reorder_det, idif, ccj_free, ccj_bytes_rank
 
-    Real(type_real), Allocatable :: ccj_module(:)
+    ! CSF coefficients of all nonequivalent configurations (C in H_CSF = C^T H C), double precision.
+    ! By default one copy per node in an MPI-3 shared-memory window (ccj_allocate); with CONF_CCJ_SHARED=0
+    ! every rank holds its own copy. ccj_bytes_rank is the largest per-rank share over all ranks.
+    Real(dp), Pointer, Contiguous :: ccj_module(:) => Null()
+    Logical                       :: ccj_shared = .False., ccj_alloc = .False.
+    Type(MPI_Win)                 :: ccj_win
+    Type(MPI_Comm)                :: ccj_node_comm
+    Integer(Kind=int64)           :: ccj_bytes_rank = 0_int64
 
     ! Spectator prescreen of compute_zzc_block (spectator_prepare): Zobrist keys of the one-electron states,
     ! shell capacities, shell occupations of the two configurations, the sorted key table of the column
@@ -28,7 +36,6 @@ Contains
     Subroutine jbasis(nconf,ncsf,nccj,max_ndcs,mype,npes)
         Use mpi_f08
         Use str_fmt, Only : startTimer, stopTimer, FormattedMemSize
-        Use mpi_utils, Only : BroadcastD_dp
         Use env_var, Only : GetEnvLogical
         Implicit None
 
@@ -42,7 +49,7 @@ Contains
         Integer, Parameter :: send_tag = 2001, return_tag = 2002, data_tag = 2003
         Type(MPI_STATUS) :: status
         Type(MPI_Datatype) :: mpi_type_real
-        Logical :: do_check
+        Logical :: do_check, direct
 
         Real(dp), Allocatable :: vec(:,:)
 
@@ -54,7 +61,7 @@ Contains
 
         Character(Len=256) :: strfmt
         Integer(Kind=int64) :: start_time, mem_jbasis, total_work, work_done
-        Character(Len=16) :: timeStr, memStr
+        Character(Len=16) :: timeStr, memStr, memStr2
 
         If (type_real == sp) Then
             mpi_type_real = MPI_REAL
@@ -111,6 +118,20 @@ Contains
             Call MPI_Bcast(ncsf_exp, nconf_neq, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
         End If
         do_check = GetEnvLogical('CONF_CSF_J2_CHECK', .false.)
+
+        ! kCSF=2,3: the number of CSFs of every class is known before solving (ncsf_exp), so the offsets
+        ! and ccj_module can be set up now and the results stored in place, without per-class buffers
+        ! (master peak 1x instead of 2x nccj). kCSF=1 finds the counts by diagonalization: buffers.
+        direct = (kCSF >= 2)
+        If (direct) Then
+            ndcs(1:nconf_neq) = ncsf_exp(1:nconf_neq)
+            iplace_cj(1) = 0
+            Do iconf_neq = 2, nconf_neq
+                iplace_cj(iconf_neq) = iplace_cj(iconf_neq-1) + ndcs(iconf_neq-1)*ndc_neq(iconf_neq-1)
+            End Do
+            nccj = iplace_cj(nconf_neq) + ndcs(nconf_neq)*ndc_neq(nconf_neq)
+            If (nccj > 0) Call ccj_allocate(nccj, mype)
+        End If
 
         If (mype == 0) Then
             Call startTimer(start_time)
@@ -184,10 +205,15 @@ Contains
                 iconf = first_iconf_for_neq(iconf_neq)
                 ndi   = ndc_neq(iconf_neq)
                 Call solve_j2(iconf_neq, iconf, ndi, ncsf_exp(iconf_neq), idet1, idet2, mype, do_check, ncsfi, vec)
-                ndcs(iconf_neq) = ncsfi
-                If (ncsfi > 0) Then
-                    Allocate(eigvec_bufs(iconf_neq)%data(ndi * ncsfi))
-                    eigvec_bufs(iconf_neq)%data = Reshape(vec, [ndi*ncsfi])
+                If (direct) Then
+                    If (ncsfi > 0) ccj_module(iplace_cj(iconf_neq)+1:iplace_cj(iconf_neq)+ndi*ncsfi) = &
+                                   Reshape(vec, [ndi*ncsfi])
+                Else
+                    ndcs(iconf_neq) = ncsfi
+                    If (ncsfi > 0) Then
+                        Allocate(eigvec_bufs(iconf_neq)%data(ndi * ncsfi))
+                        eigvec_bufs(iconf_neq)%data = Reshape(vec, [ndi*ncsfi])
+                    End If
                 End If
                 Deallocate(vec)
                 Write(18,strfmt) iconf_neq, iconf, ndi, ncsfi, mype
@@ -220,12 +246,25 @@ Contains
                     sender         = status%MPI_SOURCE
                     iconf_neq_rcvd = header(1)
                     ncsfi_rcvd     = header(2)
-                    ndcs(iconf_neq_rcvd) = ncsfi_rcvd
                     ndi_rcvd = ndc_neq(iconf_neq_rcvd)
-                    If (ncsfi_rcvd > 0) Then
-                        Allocate(eigvec_bufs(iconf_neq_rcvd)%data(ndi_rcvd * ncsfi_rcvd))
-                        Call MPI_RECV(eigvec_bufs(iconf_neq_rcvd)%data, ndi_rcvd * ncsfi_rcvd, &
-                                      MPI_DOUBLE_PRECISION, sender, data_tag, MPI_COMM_WORLD, status, ierr)
+                    If (direct) Then
+                        If (ncsfi_rcvd /= ndcs(iconf_neq_rcvd)) Then
+                            Write(*,'(4X,A,I0,A,I0,A,I0)') 'ERROR: jbasis: class ', iconf_neq_rcvd, ' returned ', &
+                                ncsfi_rcvd, ' CSFs, expected ', ndcs(iconf_neq_rcvd)
+                            Call MPI_ABORT(MPI_COMM_WORLD, 1, ierr)
+                        End If
+                        If (ncsfi_rcvd > 0) Then
+                            i1 = iplace_cj(iconf_neq_rcvd) + 1
+                            Call MPI_RECV(ccj_module(i1:i1+ndi_rcvd*ncsfi_rcvd-1), ndi_rcvd * ncsfi_rcvd, &
+                                          MPI_DOUBLE_PRECISION, sender, data_tag, MPI_COMM_WORLD, status, ierr)
+                        End If
+                    Else
+                        ndcs(iconf_neq_rcvd) = ncsfi_rcvd
+                        If (ncsfi_rcvd > 0) Then
+                            Allocate(eigvec_bufs(iconf_neq_rcvd)%data(ndi_rcvd * ncsfi_rcvd))
+                            Call MPI_RECV(eigvec_bufs(iconf_neq_rcvd)%data, ndi_rcvd * ncsfi_rcvd, &
+                                          MPI_DOUBLE_PRECISION, sender, data_tag, MPI_COMM_WORLD, status, ierr)
+                        End If
                     End If
                     Write(18,strfmt) iconf_neq_rcvd, first_iconf_for_neq(iconf_neq_rcvd), ndi_rcvd, ncsfi_rcvd, sender
                     work_done = work_done + int(ndi_rcvd, int64)**3
@@ -274,17 +313,28 @@ Contains
             nccj = nccj + ndcs(iconf_neq) * ndc_neq(iconf_neq)
         End Do
 
+        ! All ranks: allocate ccj_module (shared window per node, or a private copy per rank);
+        ! for kCSF=2,3 this was done before solving
+        If (.not. direct .and. nccj > 0) Call ccj_allocate(nccj, mype)
+
         If (mype == 0) Then
-            ! Master peak: eigvec_bufs + ccj_module coexist briefly during assembly
-            mem_jbasis = 2_int64 * int(nccj, int64) * 8_int64
+            ! Master peak: for kCSF=1 eigvec_bufs and ccj_module coexist briefly during assembly
+            mem_jbasis = int(nccj, int64) * 8_int64
+            If (.not. direct) mem_jbasis = 2_int64 * mem_jbasis
             Call FormattedMemSize(mem_jbasis, memStr)
             Write(*,'(4X,A,A)') 'jbasis: master peak memory during ccj assembly: ', Trim(memStr)
             Write(11,'(4X,A,A)') 'jbasis: master peak memory during ccj assembly: ', Trim(memStr)
-            ! All ranks allocate ccj_module after broadcast
             mem_jbasis = int(nccj, int64) * 8_int64
             Call FormattedMemSize(mem_jbasis, memStr)
-            Write(*,'(4X,A,A)') 'jbasis: ccj_module memory per core: ', Trim(memStr)
-            Write(11,'(4X,A,A)') 'jbasis: ccj_module memory per core: ', Trim(memStr)
+            Call FormattedMemSize(ccj_bytes_rank, memStr2)
+            If (ccj_shared) Then
+                strfmt = 'jbasis: ccj_module '//Trim(memStr)//', one copy per node (shared memory); '// &
+                         'largest share per rank '//Trim(memStr2)
+            Else
+                strfmt = 'jbasis: ccj_module memory per core: '//Trim(memStr)//' (CONF_CCJ_SHARED=0: a copy on every rank)'
+            End If
+            Write( *,'(4X,A)') Trim(strfmt)
+            Write(11,'(4X,A)') Trim(strfmt)
         End If
 
         iplace_cj(1) = 0
@@ -293,9 +343,8 @@ Contains
             iplace_cj(iconf_neq) = iplace_cj(ic1) + ndcs(ic1)*ndc_neq(ic1)
         End Do
 
-        ! Master assembles ccj_module from eigvec_bufs, broadcasts to all ranks
-        If (mype == 0 .and. nccj > 0) Then
-            Allocate(ccj_module(nccj))
+        ! kCSF=1: master assembles ccj_module from eigvec_bufs; then ccj_module is copied to all nodes/ranks
+        If (mype == 0 .and. nccj > 0 .and. .not. direct) Then
             Do iconf_neq = 1, nconf_neq
                 ncsfi = ndcs(iconf_neq)
                 If (ncsfi > 0) Then
@@ -310,11 +359,9 @@ Contains
             End Do
             Deallocate(eigvec_bufs)
         End If
+        If (Allocated(eigvec_bufs)) Deallocate(eigvec_bufs)
 
-        If (nccj > 0) Then
-            If (.not. Allocated(ccj_module)) Allocate(ccj_module(nccj))
-            Call BroadcastD_dp(ccj_module, int(nccj, int64), 0, mpi_type_real, 0, MPI_COMM_WORLD, ierr)
-        End If
+        If (nccj > 0) Call ccj_distribute(nccj, mype)
 
         ncsf = 0
         max_ndcs = 0
@@ -1006,7 +1053,7 @@ Contains
         Integer(Kind=int64)   :: s1, stot, ih8_before
         Integer(Kind=int64)   :: maxmem, statmem, statmem_copy, NumH_running, maxme_running
         Real(dp) :: Hmin, hij
-        Real(dp), Allocatable, Dimension(:) :: ccj, buf
+        Real(dp), Allocatable, Dimension(:) :: buf
         Real(dp), Allocatable, Dimension(:,:) :: zzc
         Character(Len=16)     :: memStr, memStr2, memStr3, memStr4, memStr5, memTotStr, memTotStr2, counterStr, timeStr
         Integer, Parameter    :: send_tag = 2001, return_tag = 2002
@@ -1018,7 +1065,6 @@ Contains
             mpi_type_real = MPI_DOUBLE_PRECISION
         End If
 
-        If (.not. allocated(ccj)) allocate(ccj(nccj))
         If (.not. allocated(zzc)) allocate(zzc(max_ndcs,max_ndcs))
         If (.not. allocated(buf)) allocate(buf(max_ndcs))
         If (.not. allocated(idet1)) allocate(idet1(Ne))
@@ -1039,9 +1085,6 @@ Contains
 
         Call IVAccumulatorInit(iva1, vaGrowBy)
         Call IVAccumulatorInit(iva2, vaGrowBy)
-
-        ! Reading the list of the symmetrized coefficients
-        ccj(1:nccj) = ccj_module(1:nccj)
 
         mesplit = max(1, nconf / 10)
         j = 1
@@ -1218,7 +1261,7 @@ Contains
                             End If
                         End Do
                     Else
-                        Call compute_zzc_block(iconf, jconf, idf, nci, ndi, ncj, ndj, iconf_neq, jconf_neq, ccj, zzc, buf, idet1, idet2)
+                        Call compute_zzc_block(iconf, jconf, idf, nci, ndi, ncj, ndj, iconf_neq, jconf_neq, ccj_module, zzc, buf, idet1, idet2)
                         do ic=1,nci
                             jc2=ncj
                             if (iconf.eq.jconf) jc2=ic
@@ -1325,7 +1368,11 @@ Contains
 
         deallocate(buf)
         deallocate(zzc)
-        deallocate(ccj)
+        ! Private copies (CONF_CCJ_SHARED=0) are needed after FormH only by the master (unsym)
+        If (.not. ccj_shared .and. mype /= 0 .and. ccj_alloc) Then
+            Deallocate(ccj_module)
+            ccj_alloc = .False.
+        End If
 
         If (mype == 0) Then
             Call stopTimer(stot, timeStr)
@@ -1514,7 +1561,7 @@ Contains
                             End Do
                         Else
                             Call compute_zzc_block(iconf, jconf, idf, nci, ndi, ncj, ndj, iconf_neq, jconf_neq, &
-                                                   ccj, zzc, buf, idet1, idet2)
+                                                   ccj_module, zzc, buf, idet1, idet2)
                             Do ic = 1, nci
                                 jc2 = ncj
                                 If (iconf == jconf) jc2 = ic
@@ -2054,13 +2101,10 @@ Contains
         Integer :: ncsf, nconf, nccj
 
         Integer :: jmax, j, idum, i, iconf_neq, nci, ndi, n1, n2, k, n, ic, iccj, iconf, id
-        Real(dp), Allocatable, Dimension(:) :: ccj, ccs, cc
+        Real(dp), Allocatable, Dimension(:) :: ccs, cc
 
-        allocate(ccj(nccj))
         allocate(ccs(ncsf))
         allocate(cc(nd))
-
-        ccj(1:nccj) = ccj_module(1:nccj)
 
         open(unit=17,file='CONF.WFS',status='UNKNOWN',form='UNFORMATTED')
         jmax=nlv
@@ -2080,7 +2124,7 @@ Contains
                     do ic=1,nci
                         k=ic+mdcs(iconf)
                         iccj=id+(ic-1)*ndi+iplace_cj(iconf_neq)
-                        cc(n)=cc(n)+ccs(k)*ccj(iccj)
+                        cc(n)=cc(n)+ccs(k)*ccj_module(iccj)
                     end do
                 end do
             end do
@@ -2091,11 +2135,95 @@ Contains
 
         deallocate(cc)
         deallocate(ccs)
-        deallocate(ccj)
-        If (Allocated(ccj_module)) Deallocate(ccj_module)
 
     End Subroutine unsym
 
+    Subroutine ccj_allocate(nccj, mype)
+        ! Allocates ccj_module(nccj) on all ranks (collective). By default it is one MPI-3 shared-memory
+        ! window per node: the lowest rank of the node holds the array and the other ranks of the node read
+        ! it directly. CONF_CCJ_SHARED=0 gives every rank a private copy instead. Sets ccj_bytes_rank, the
+        ! largest per-rank share of ccj over all ranks (a node with few ranks carries a larger share).
+        Use mpi_f08
+        Use, Intrinsic :: iso_c_binding, Only : c_ptr, c_f_pointer
+        Use env_var, Only : GetEnvLogical
+        Implicit None
+        Integer, Intent(In) :: nccj, mype
+        Integer :: node_rank, node_size, disp_unit, ierr
+        Integer(Kind=MPI_ADDRESS_KIND) :: wsize
+        Integer(Kind=int64) :: share
+        Type(c_ptr) :: baseptr
+
+        ccj_shared = GetEnvLogical('CONF_CCJ_SHARED', .true.)
+        If (ccj_shared) Then
+            Call MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, mype, MPI_INFO_NULL, ccj_node_comm, ierr)
+            Call MPI_Comm_rank(ccj_node_comm, node_rank, ierr)
+            Call MPI_Comm_size(ccj_node_comm, node_size, ierr)
+            wsize = 0_MPI_ADDRESS_KIND
+            If (node_rank == 0) wsize = Int(nccj, MPI_ADDRESS_KIND) * 8_MPI_ADDRESS_KIND
+            Call MPI_Win_allocate_shared(wsize, 8, MPI_INFO_NULL, ccj_node_comm, baseptr, ccj_win, ierr)
+            ! every rank of the node addresses the segment of node rank 0
+            Call MPI_Win_shared_query(ccj_win, 0, wsize, disp_unit, baseptr, ierr)
+            Call c_f_pointer(baseptr, ccj_module, [nccj])
+            ! passive-target epoch for load/store access, synchronized by MPI_Win_sync + barrier
+            Call MPI_Win_lock_all(MPI_MODE_NOCHECK, ccj_win, ierr)
+            share = (Int(nccj, int64) * 8_int64 + node_size - 1) / node_size
+        Else
+            Allocate(ccj_module(nccj))
+            share = Int(nccj, int64) * 8_int64
+        End If
+        ccj_alloc = .True.
+        Call MPI_Allreduce(share, ccj_bytes_rank, 1, MPI_INTEGER8, MPI_MAX, MPI_COMM_WORLD, ierr)
+    End Subroutine ccj_allocate
+
+    Subroutine ccj_distribute(nccj, mype)
+        ! Copies ccj_module, filled on world rank 0, to every node (shared window: broadcast among the
+        ! lowest ranks of the nodes) or to every rank (private copies). Collective on all ranks.
+        Use mpi_f08
+        Use mpi_utils, Only : BroadcastD_dp
+        Implicit None
+        Integer, Intent(In) :: nccj, mype
+        Integer :: node_rank, color, ierr
+        Type(MPI_Comm) :: leader_comm
+
+        If (ccj_shared) Then
+            Call MPI_Comm_rank(ccj_node_comm, node_rank, ierr)
+            color = MPI_UNDEFINED
+            If (node_rank == 0) color = 0
+            ! world rank 0 is node rank 0 of its node and rank 0 of leader_comm (key = world rank)
+            Call MPI_Comm_split(MPI_COMM_WORLD, color, mype, leader_comm, ierr)
+            If (node_rank == 0) Then
+                Call BroadcastD_dp(ccj_module, Int(nccj, int64), 0, MPI_DOUBLE_PRECISION, 0, leader_comm, ierr)
+                Call MPI_Comm_free(leader_comm, ierr)
+            End If
+            ! make the node leader's stores visible to the other ranks of the node
+            Call MPI_Win_sync(ccj_win, ierr)
+            Call MPI_Barrier(ccj_node_comm, ierr)
+            Call MPI_Win_sync(ccj_win, ierr)
+        Else
+            Call BroadcastD_dp(ccj_module, Int(nccj, int64), 0, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
+        End If
+    End Subroutine ccj_distribute
+
+    Subroutine ccj_free
+        ! Releases ccj_module. Must be called by all ranks once the CSF coefficients are no longer needed
+        ! (after unsym), since freeing the shared window is collective on each node.
+        Use mpi_f08
+        Implicit None
+        Integer :: ierr
+
+        If (ccj_shared) Then
+            If (ccj_alloc) Then
+                Call MPI_Win_unlock_all(ccj_win, ierr)
+                Call MPI_Win_free(ccj_win, ierr)
+                Call MPI_Comm_free(ccj_node_comm, ierr)
+            End If
+            ccj_module => Null()
+        Else
+            If (ccj_alloc) Deallocate(ccj_module)
+        End If
+        ccj_alloc = .False.
+        ccj_shared = .False.
+    End Subroutine ccj_free
     Subroutine reorder_det(nconf,det_arr,det_arr_orig)
         Implicit None
         Integer :: nconf

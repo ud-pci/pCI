@@ -54,7 +54,7 @@ Program pconf
     ! - - - - - - - - - - - - - - - - - - - - - - - - -
     Use conf_variables
     Use mpi_f08
-    Use csf, Only : jbasis_init, jbasis, nonequiv_conf, formh_sym, unsym, reorder_det
+    Use csf, Only : jbasis_init, jbasis, nonequiv_conf, formh_sym, unsym, reorder_det, ccj_free, ccj_bytes_rank
     use determinants, only : Wdet, calcNd0, Dinit, Det_Number, Det_List, Jterm, Rdet, bits_per_int, &
                             Barr, FormBarr, convert_int_rep_to_bit_rep, num_ints_bit_rep
     Use integrals, only : Rint, BuildGauntLUT, BuildHintLUT, BuildHintSLUT, BuildGintHash, BuildGintSHash, BuildISLUT
@@ -279,6 +279,8 @@ Program pconf
             Call unsym(ncsf,Nc,nccj)
             Call WriteXIJ
         End If
+        ! collective: the shared ccj window is freed on every node
+        Call ccj_free
     End If
 
     ! If ArrB is still distributed (kCSF==0 path skipped the reallocation above),
@@ -1097,7 +1099,8 @@ Contains
 
         Call calcMemFormHArrays
         If (kCSF > 0) Then
-            Call FormattedMemSize(memFormH + int(nccj, int64) * 8_int64, memStr)
+            ! ccj_bytes_rank: the largest per-rank share of the CSF coefficients (shared per node by default)
+            Call FormattedMemSize(memFormH + ccj_bytes_rank, memStr)
         Else
             Call FormattedMemSize(memFormH, memStr)
         End If
@@ -1105,6 +1108,8 @@ Contains
                             Trim(memStr), ' per rank'
         
         memEstimate = memFormH + memStaticArrays
+        ! The CSF coefficients stay allocated until unsym, after Davidson, so they count like static arrays
+        If (kCSF > 0) memEstimate = memEstimate + ccj_bytes_rank
     
         ! ArrB, B2, B1_loc distributed: each rank holds ~Nd/npes rows.
         mem = bytesReal * (Nd/npes) * IPlv & ! ArrB (distributed ~Nd/npes rows per rank)
