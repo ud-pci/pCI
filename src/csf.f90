@@ -13,6 +13,16 @@ Module csf
 
     Real(type_real), Allocatable :: ccj_module(:)
 
+    ! Spectator prescreen of compute_zzc_block (spectator_prepare): Zobrist keys of the one-electron states,
+    ! shell capacities, shell occupations of the two configurations, the sorted key table of the column
+    ! configuration (spec_hash, spec_perm; spec_nkey entries), the partner list of one row (spec_part) with
+    ! its marker array (spec_mark), and the number of electrons moved between the configurations
+    ! (spec_mode = 0, 1, 2)
+    Integer(Kind=int64), Allocatable :: zob_key(:), spec_hash(:)
+    Integer, Allocatable             :: spec_perm(:), spec_part(:), spec_mark(:), occ_i(:), occ_j(:), spec_cap(:)
+    Logical, Allocatable             :: spec_shell(:)
+    Integer                          :: spec_mode = 0, spec_nkey = 0
+
 Contains
 
     Subroutine jbasis(nconf,ncsf,nccj,max_ndcs,mype,npes)
@@ -148,7 +158,8 @@ Contains
         End Do
 
         ! Report estimated memory requirements before dispatch
-        If (mype == 0) Then
+        ! (kCSF=3 builds no ndi x ndi matrix, and its cost is not ~ndi**3)
+        If (mype == 0 .and. kCSF < 3) Then
             ! Worker peak memory: ndi_max x ndi_max matrix (zz)
             mem_jbasis = int(maxval(ndc_neq(1:nconf_neq)), int64)**2 * 8_int64
             Call FormattedMemSize(mem_jbasis, memStr)
@@ -973,7 +984,8 @@ Contains
 
         Integer :: mype, npes, mpierr
         Integer :: nconf, ncsf, nccj, max_ndcs
-        Integer :: numzero, iconf, iconf_neq, nci, ndi, jconf, jconf_neq, ncj, ndj, idf
+        Integer :: iconf, iconf_neq, nci, ndi, jconf, jconf_neq, ncj, ndj, idf
+        Integer(Kind=int64) :: numzero
         Integer :: n, k, jc, jc2, ic, m
         Logical :: skip_emu
         Integer(Kind=int64) :: counter1, counter2
@@ -981,6 +993,10 @@ Contains
         Integer :: an_id, nnd, num_done, sender, iconf_task
         Integer(Kind=int64) :: cntarray(2)
         Integer(Kind=int64) :: ih8_max
+        Integer, Parameter    :: nhthr = 8
+        Real(dp), Parameter   :: hthr(nhthr) = [1.d-14, 1.d-12, 1.d-10, 1.d-8, 1.d-6, 1.d-5, 1.d-4, 1.d-3]
+        Integer(Kind=int64)   :: hcount(nhthr), ihval
+        Integer :: ihthr
         Type(MPI_STATUS) :: status
         Integer, Allocatable, Dimension(:) :: idet1, idet2
         Integer, Allocatable, Dimension(:) :: iconf_processed
@@ -1034,7 +1050,7 @@ Contains
         NumH=0
         Kherr=0
         Kgerr=0
-        numzero=0
+        numzero=0_int64
         Hmin=0.d0
         Hamil%minval = 0.d0
         if (Ksig.EQ.2) then
@@ -1400,12 +1416,22 @@ Contains
 
         memEstimate = memEstimate + ih8_max * 16
 
-        Call MPI_AllReduce(MPI_IN_PLACE, numzero, 1, MPI_INTEGER, MPI_SUM, MPI_COMM_WORLD, mpierr)
+        Call MPI_AllReduce(MPI_IN_PLACE, numzero, 1, MPI_INTEGER8, MPI_SUM, MPI_COMM_WORLD, mpierr)
 
         ! give all cores Hmin, the minimum matrix element value (local min first, then global reduce)
         Hamil%minval = minval(Hamil%val(1:ih8))
         Call MPI_AllReduce(MPI_IN_PLACE, Hamil%minval, 1, mpi_type_real, MPI_MIN, MPI_COMM_WORLD, mpierr)
         
+        ! Size distribution of the stored elements: what a threshold on H would keep. All elements of an
+        ! interacting block are stored, so this count shows the sparsity of the CSF basis that NumH hides.
+        hcount = 0_int64
+        Do ihval = 1_int64, ih8
+            Do ihthr = 1, nhthr
+                If (Abs(Hamil%val(ihval)) > hthr(ihthr)) hcount(ihthr) = hcount(ihthr) + 1_int64
+            End Do
+        End Do
+        Call MPI_AllReduce(MPI_IN_PLACE, hcount, nhthr, MPI_INTEGER8, MPI_SUM, MPI_COMM_WORLD, mpierr)
+
         If (mype == 0) print*, '========== Formation of Hamiltonian matrix completed =========='
 
         If (mype == 0) Then
@@ -1423,6 +1449,13 @@ Contains
             Write(counterStr,fmt='(F14.8)') Hamil%minval
             Write( 6,'(4X,"Hmin = ",A)') Trim(AdjustL(counterStr))
             Write(11,'(4X,"Hmin = ",A)') Trim(AdjustL(counterStr))
+
+            ! Write number of stored elements above each threshold
+            Do ihthr = 1, nhthr
+                Write(counterStr,fmt='(I16)') hcount(ihthr)
+                Write( 6,'(4X,"NumH(|H| > ",ES7.0,") = ",A)') hthr(ihthr), Trim(AdjustL(counterStr))
+                Write(11,'(4X,"NumH(|H| > ",ES7.0,") = ",A)') hthr(ihthr), Trim(AdjustL(counterStr))
+            End Do
         End If
 
         deallocate(buf)
@@ -1437,37 +1470,65 @@ Contains
 
     Subroutine compute_zzc_block(iconf, jconf, idf, nci, ndi, ncj, ndj, iconf_neq, jconf_neq, ccj, zzc, buf, idet1, idet2)
         ! Compute the CSF-level matrix element block zzc(nci,ncj) for a given (iconf, jconf) pair.
-        ! Called identically by the comparison and calculation stages of formh_sym.
+        ! Called by the calculation stage of formh_sym.
+        ! Only the determinant pairs whose spectator orbitals can allow a nonzero element reach Hmatrix
+        ! (see spectator_prepare; idif = 0, 1, 2); every other pair of the block is zero. The nonzero terms
+        ! are added in the same order as in the full loop, so the block is the same to the last bit.
         Implicit None
-        
+
         Integer,  Intent(In)    :: iconf, jconf, idf, nci, ndi, ncj, ndj, iconf_neq, jconf_neq
         Real(dp), Intent(In)    :: ccj(:)
         Real(dp), Intent(Out)   :: zzc(:,:)
         Real(dp), Intent(InOut) :: buf(:)
         Integer, Allocatable, Intent(InOut) :: idet1(:), idet2(:)
-        Integer  :: n1, n2, k1, k2, n, k, id, jd, ic, jc, iccj, jccj
+        Integer  :: n1, n2, k1, k2, n, k, id, jd, ic, jc, iccj, jccj, ip, npart
+        Logical  :: grouped, any_h
         Real(dp) :: hij
 
         zzc(1:nci,1:ncj) = 0.d0
         n1 = mdc(iconf) + 1
         n2 = n1 + ndc(iconf) - 1
+        k1 = mdc(jconf) + 1
+        k2 = k1 + ndc(jconf) - 1
+        grouped = .false.
+        If (idf <= 2) Call spectator_prepare(n1, k1, ndj, grouped)
         do n = n1, n2
             id = n - n1 + 1
             idet1(1:Ne) = Iarr(1:Ne,n)
-            k1 = mdc(jconf) + 1
-            k2 = k1 + ndc(jconf) - 1
             buf(1:ncj) = 0.d0
-            do k = k1, k2
-                idet2(1:Ne) = Iarr(1:Ne,k)
-                if (Kdsig.NE.0) E_k = Diag(k)
-                call Hmatrix(idf, idet1, idet2, hij)
-                if (dabs(hij).lt.1.d-20) cycle
-                jd = k - k1 + 1
-                do jc = 1, ncj
-                    jccj = jd + (jc-1)*ndj + iplace_cj(jconf_neq)
-                    buf(jc) = buf(jc) + hij*ccj(jccj)
+            any_h = .false.
+            If (grouped) Then
+                ! possible partners of determinant n, in determinant order
+                Call spectator_partners(n, npart)
+                do ip = 1, npart
+                    jd = spec_part(ip)
+                    k = k1 + jd - 1
+                    idet2(1:Ne) = Iarr(1:Ne,k)
+                    if (Kdsig.NE.0) E_k = Diag(k)
+                    call Hmatrix(idf, idet1, idet2, hij)
+                    if (dabs(hij).lt.1.d-20) cycle
+                    any_h = .true.
+                    do jc = 1, ncj
+                        jccj = jd + (jc-1)*ndj + iplace_cj(jconf_neq)
+                        buf(jc) = buf(jc) + hij*ccj(jccj)
+                    end do
                 end do
-            end do
+            Else
+                do k = k1, k2
+                    idet2(1:Ne) = Iarr(1:Ne,k)
+                    if (Kdsig.NE.0) E_k = Diag(k)
+                    call Hmatrix(idf, idet1, idet2, hij)
+                    if (dabs(hij).lt.1.d-20) cycle
+                    any_h = .true.
+                    jd = k - k1 + 1
+                    do jc = 1, ncj
+                        jccj = jd + (jc-1)*ndj + iplace_cj(jconf_neq)
+                        buf(jc) = buf(jc) + hij*ccj(jccj)
+                    end do
+                end do
+            End If
+            ! a row without partners adds nothing to zzc
+            If (.not. any_h) cycle
             do ic = 1, nci
                 iccj = id + (ic-1)*ndi + iplace_cj(iconf_neq)
                 do jc = 1, ncj
@@ -1476,6 +1537,312 @@ Contains
             end do
         end do
     End Subroutine compute_zzc_block
+
+    Subroutine spectator_prepare(n1, k1, ndj, grouped)
+        ! Prescreen for a block of compute_zzc_block. n1 and k1 are the first determinants of the row and
+        ! column configurations, ndj the number of column determinants.
+        ! Spectator shells have the same occupation in both configurations. If d electrons move between
+        ! the configurations, a determinant pair differs by at least d orbitals outside the spectator shells,
+        ! so its matrix element can be nonzero only if the spectator orbitals differ by at most 2-d orbitals.
+        ! Full spectator shells are the same in every determinant and are left out; the other spectator
+        ! shells are "active" (nact orbitals per determinant). The keys of a determinant are Zobrist hashes
+        ! (XOR of fixed random keys) of its active spectator orbitals with 2-d of them removed:
+        !   d = 2: one key, the hash of all active spectator orbitals (identical spectators).
+        !   d = 1: nact "delete-one" keys. A pair one orbital apart shares exactly one key.
+        !   d = 0: nact*(nact-1)/2 "delete-two" keys (diagonal blocks). A pair two orbitals apart shares
+        !          exactly one key, a pair one apart nact-1 keys.
+        ! Every pair that can interact shares a key; a hash collision only adds a pair that Hmatrix returns
+        ! as zero. The column keys are sorted, ties in determinant order; spectator_partners returns the
+        ! columns that share a key with a row determinant, without repeats and in determinant order.
+        ! grouped = .false. (use the full loop) if d > 2 or nact <= 2-d (then every pair can interact).
+        Implicit None
+
+        Integer, Intent(In)  :: n1, k1, ndj
+        Logical, Intent(Out) :: grouped
+        Integer :: q, is, nmove, nact, ndel, jd, m, nkey, a, b
+        Integer :: la(Ne)
+        Integer(Kind=int64) :: x, hd
+
+        If (.not. Allocated(zob_key)) Then
+            ! xorshift64 sequence: shifts and XORs only, no integer overflow
+            Allocate(zob_key(Nst), occ_i(Ns), occ_j(Ns), spec_shell(Ns), spec_cap(Ns))
+            x = 88172645463325252_int64
+            Do q = 1, Nst
+                x = ieor(x, ishft(x, 13))
+                x = ieor(x, ishft(x, -7))
+                x = ieor(x, ishft(x, 17))
+                zob_key(q) = x
+            End Do
+            spec_cap(1:Ns) = 0
+            Do q = 1, Nst
+                spec_cap(Nh(q)) = spec_cap(Nh(q)) + 1
+            End Do
+        End If
+
+        occ_i(1:Ns) = 0
+        occ_j(1:Ns) = 0
+        Do q = 1, Ne
+            occ_i(Nh(Iarr(q,n1))) = occ_i(Nh(Iarr(q,n1))) + 1
+            occ_j(Nh(Iarr(q,k1))) = occ_j(Nh(Iarr(q,k1))) + 1
+        End Do
+        nmove = 0
+        Do is = 1, Ns
+            nmove = nmove + Max(0, occ_i(is) - occ_j(is))
+        End Do
+        grouped = (nmove <= 2)
+        If (.not. grouped) Return
+        spec_shell(1:Ns) = (occ_i(1:Ns) == occ_j(1:Ns) .and. occ_j(1:Ns) < spec_cap(1:Ns))
+        nact = 0
+        Do q = 1, Ne
+            If (spec_shell(Nh(Iarr(q,k1)))) nact = nact + 1
+        End Do
+        ndel = 2 - nmove
+        If (nact <= ndel) Then
+            grouped = .false.
+            Return
+        End If
+        spec_mode = nmove
+
+        Select Case (ndel)
+        Case (0)
+            nkey = ndj
+        Case (1)
+            nkey = ndj * nact
+        Case Default
+            nkey = ndj * (nact * (nact - 1) / 2)
+        End Select
+        If (Allocated(spec_hash)) Then
+            If (Size(spec_hash) < nkey) Deallocate(spec_hash, spec_perm)
+        End If
+        If (.not. Allocated(spec_hash)) Allocate(spec_hash(nkey), spec_perm(nkey))
+        If (Allocated(spec_part)) Then
+            If (Size(spec_part) < ndj) Deallocate(spec_part, spec_mark)
+        End If
+        If (.not. Allocated(spec_part)) Allocate(spec_part(ndj), spec_mark(ndj))
+
+        m = 0
+        Do jd = 1, ndj
+            Call spectator_orbitals(k1 + jd - 1, la, a, hd)
+            Select Case (ndel)
+            Case (0)
+                m = m + 1
+                spec_hash(m) = hd
+                spec_perm(m) = jd
+            Case (1)
+                Do a = 1, nact
+                    m = m + 1
+                    spec_hash(m) = ieor(hd, zob_key(la(a)))
+                    spec_perm(m) = jd
+                End Do
+            Case Default
+                Do a = 1, nact - 1
+                    Do b = a + 1, nact
+                        m = m + 1
+                        spec_hash(m) = ieor(hd, ieor(zob_key(la(a)), zob_key(la(b))))
+                        spec_perm(m) = jd
+                    End Do
+                End Do
+            End Select
+        End Do
+        spec_nkey = m
+        Call sort_hash(m, spec_hash, spec_perm)
+        ! spec_mark(jd) = last row determinant that listed column jd; row indices n are > 0
+        spec_mark(1:ndj) = 0
+    End Subroutine spectator_prepare
+
+    Subroutine spectator_orbitals(n, la, na, hd)
+        ! Active spectator orbitals of determinant n in la(1:na) and their Zobrist hash hd
+        ! (spec_shell set by spectator_prepare)
+        Implicit None
+
+        Integer, Intent(In)  :: n
+        Integer, Intent(Out) :: la(:), na
+        Integer(Kind=int64), Intent(Out) :: hd
+        Integer :: q, l
+
+        hd = 0_int64
+        na = 0
+        Do q = 1, Ne
+            l = Iarr(q,n)
+            If (.not. spec_shell(Nh(l))) Cycle
+            na = na + 1
+            la(na) = l
+            hd = ieor(hd, zob_key(l))
+        End Do
+    End Subroutine spectator_orbitals
+
+    Subroutine spectator_partners(n, npart)
+        ! Column determinants (1..ndj) that share a key with row determinant n, ascending and without
+        ! repeats, in spec_part(1:npart). Uses the table of the last call of spectator_prepare.
+        Implicit None
+
+        Integer, Intent(In)  :: n
+        Integer, Intent(Out) :: npart
+        Integer :: a, b, na, ig1, ig2
+        Integer :: la(Ne)
+        Integer(Kind=int64) :: hn
+
+        Call spectator_orbitals(n, la, na, hn)
+        If (spec_mode == 2) Then
+            ! one key per column, sorted in determinant order within equal keys
+            Call spectator_range(hn, ig1, ig2)
+            npart = Max(0, ig2 - ig1 + 1)
+            spec_part(1:npart) = spec_perm(ig1:ig1+npart-1)
+            Return
+        End If
+        npart = 0
+        Do a = 1, na
+            If (spec_mode == 1) Then
+                Call spectator_range(ieor(hn, zob_key(la(a))), ig1, ig2)
+                Call add_partners(ig1, ig2)
+            Else
+                Do b = a + 1, na
+                    Call spectator_range(ieor(hn, ieor(zob_key(la(a)), zob_key(la(b)))), ig1, ig2)
+                    Call add_partners(ig1, ig2)
+                End Do
+            End If
+        End Do
+        Call sort_int(npart, spec_part)
+
+    Contains
+
+        Subroutine add_partners(ig1, ig2)
+            ! append the columns at key positions ig1..ig2 that are not listed yet
+            Integer, Intent(In) :: ig1, ig2
+            Integer :: ig, jd
+            Do ig = ig1, ig2
+                jd = spec_perm(ig)
+                If (spec_mark(jd) == n) Cycle
+                spec_mark(jd) = n
+                npart = npart + 1
+                spec_part(npart) = jd
+            End Do
+        End Subroutine add_partners
+    End Subroutine spectator_partners
+
+    Subroutine spectator_range(hn, ig1, ig2)
+        ! Positions ig1..ig2 in spec_hash(1:spec_nkey) that hold the key hn (ig2 < ig1 if there are none),
+        ! by binary search
+        Implicit None
+
+        Integer(Kind=int64), Intent(In) :: hn
+        Integer, Intent(Out) :: ig1, ig2
+        Integer :: lo, hi, mid
+
+        lo = 1
+        hi = spec_nkey + 1
+        Do While (lo < hi)
+            mid = (lo + hi) / 2
+            If (spec_hash(mid) < hn) Then
+                lo = mid + 1
+            Else
+                hi = mid
+            End If
+        End Do
+        ig1 = lo
+        hi = spec_nkey + 1
+        Do While (lo < hi)
+            mid = (lo + hi) / 2
+            If (spec_hash(mid) <= hn) Then
+                lo = mid + 1
+            Else
+                hi = mid
+            End If
+        End Do
+        ig2 = lo - 1
+    End Subroutine spectator_range
+
+    Subroutine sort_hash(n, h, p)
+        ! Heapsort of the pairs (h(i), p(i)), i = 1..n, ascending in h, ties ascending in p
+        Implicit None
+
+        Integer, Intent(In) :: n
+        Integer(Kind=int64), Intent(InOut) :: h(:)
+        Integer, Intent(InOut) :: p(:)
+        Integer :: i, iend, root, child, tp
+        Integer(Kind=int64) :: th
+
+        Do i = n/2, 1, -1
+            root = i
+            iend = n
+            Do
+                child = 2*root
+                If (child > iend) Exit
+                If (child < iend) Then
+                    If (h(child) < h(child+1) .or. (h(child) == h(child+1) .and. p(child) < p(child+1))) child = child + 1
+                End If
+                If (h(root) < h(child) .or. (h(root) == h(child) .and. p(root) < p(child))) Then
+                    th = h(root); h(root) = h(child); h(child) = th
+                    tp = p(root); p(root) = p(child); p(child) = tp
+                    root = child
+                Else
+                    Exit
+                End If
+            End Do
+        End Do
+        Do iend = n - 1, 1, -1
+            th = h(1); h(1) = h(iend+1); h(iend+1) = th
+            tp = p(1); p(1) = p(iend+1); p(iend+1) = tp
+            root = 1
+            Do
+                child = 2*root
+                If (child > iend) Exit
+                If (child < iend) Then
+                    If (h(child) < h(child+1) .or. (h(child) == h(child+1) .and. p(child) < p(child+1))) child = child + 1
+                End If
+                If (h(root) < h(child) .or. (h(root) == h(child) .and. p(root) < p(child))) Then
+                    th = h(root); h(root) = h(child); h(child) = th
+                    tp = p(root); p(root) = p(child); p(child) = tp
+                    root = child
+                Else
+                    Exit
+                End If
+            End Do
+        End Do
+    End Subroutine sort_hash
+
+    Subroutine sort_int(n, a)
+        ! Heapsort of a(1:n), ascending
+        Implicit None
+
+        Integer, Intent(In) :: n
+        Integer, Intent(InOut) :: a(:)
+        Integer :: i, iend, root, child, t
+
+        Do i = n/2, 1, -1
+            root = i
+            Do
+                child = 2*root
+                If (child > n) Exit
+                If (child < n) Then
+                    If (a(child) < a(child+1)) child = child + 1
+                End If
+                If (a(root) < a(child)) Then
+                    t = a(root); a(root) = a(child); a(child) = t
+                    root = child
+                Else
+                    Exit
+                End If
+            End Do
+        End Do
+        Do iend = n - 1, 1, -1
+            t = a(1); a(1) = a(iend+1); a(iend+1) = t
+            root = 1
+            Do
+                child = 2*root
+                If (child > iend) Exit
+                If (child < iend) Then
+                    If (a(child) < a(child+1)) child = child + 1
+                End If
+                If (a(root) < a(child)) Then
+                    t = a(root); a(root) = a(child); a(child) = t
+                    root = child
+                Else
+                    Exit
+                End If
+            End Do
+        End Do
+    End Subroutine sort_int
 
     Subroutine Hmatrix(icomp,idet1,idet2,t)
         Use integrals, Only : Hint, Gint
