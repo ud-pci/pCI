@@ -338,7 +338,7 @@ Contains
         Character(Len=64) :: strfmt
         Character(Len=4) :: version
 
-        version = '9.2'
+        version = '9.3'
         Select Case(type_real)
         Case(sp)
             strfmt = '(4X,"Program pconf v'// Trim(AdjustL(version)) //' with single precision")'
@@ -1009,6 +1009,7 @@ Contains
         If (.not. Allocated(Nc0)) Allocate(Nc0(Nc))
         If (.not. Allocated(Ndc)) Allocate(Ndc(Nc))
         If (.not. Allocated(Ncd)) Allocate(Ncd(Nd))
+        If (.not. Allocated(Mdc)) Allocate(Mdc(Nc))
         If (.not. Allocated(Jz)) Allocate(Jz(Nst))
         If (.not. Allocated(Nh)) Allocate(Nh(Nst))
         If (.not. Allocated(Diag)) Allocate(Diag(nbas))
@@ -1143,6 +1144,7 @@ Contains
         Integer(Kind=int64) :: count
 
         Call MPI_Bcast(KXIJ, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, mpierr)
+        Call MPI_Bcast(KRefresh, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, mpierr)
         Call MPI_Bcast(KWeights, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, mpierr)
         Call MPI_Bcast(KLSJ, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, mpierr)
         Call MPI_Bcast(Kv, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, mpierr)
@@ -1181,6 +1183,7 @@ Contains
         Call MPI_Bcast(In, Ngaunt, MPI_INTEGER, 0, MPI_COMM_WORLD, mpierr)
         Call MPI_Bcast(Ndc, Nc, MPI_INTEGER, 0, MPI_COMM_WORLD, mpierr)
         Call MPI_Bcast(Ncd, Nd, MPI_INTEGER, 0, MPI_COMM_WORLD, mpierr)
+        Call MPI_Bcast(Mdc, Nc, MPI_INTEGER, 0, MPI_COMM_WORLD, mpierr)
         Call MPI_Bcast(Gnt, Ngaunt, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, mpierr)
         Call MPI_Bcast(num_gaunts_per_partial_wave, Nlx+1, MPI_INTEGER, 0, MPI_COMM_WORLD, mpierr)
         Call MPI_Bcast(Nh, Nst, MPI_INTEGER, 0, MPI_COMM_WORLD, mpierr)
@@ -1273,6 +1276,8 @@ Contains
         Type(IVAccumulator)   :: iva1, iva2
         Type(RVAccumulator)   :: rva1
         Integer               :: vaGrowBy, ndGrowBy, ndsplit, ndcnt
+        Integer               :: inb, nconf_nb, iconf_cur
+        Integer, Allocatable, Dimension(:) :: iconf_nb, icomp_nb
         Integer, Parameter    :: send_tag = 2001, return_tag = 2002
 
         Call startTimer(stot)
@@ -1288,7 +1293,10 @@ Contains
 
         Allocate(idet1(Ne),idet2(Ne),iconf1(Ne),iconf2(Ne),cntarray(3))
         vaGrowBy = vaBinSize
-        ndGrowBy = 1
+        ndGrowBy = 256 ! max determinants per chunk; chunks never cross a configuration boundary
+
+        Allocate(iconf_nb(Nc), icomp_nb(Nc))
+        iconf_cur = 0 ! configuration whose neighbor list is currently stored
 
         If (mype==0) Then
             Write(counterStr,fmt='(I16)') vaGrowBy
@@ -1323,14 +1331,17 @@ Contains
                     Call Gdet(n,idet1)
                     If (use_bit_rep) bdet1 = Barr(1:num_ints_bit_rep, n)
                     iconf1(1:Ne) = Nh(idet1(1:Ne))
-                    k=0
-                    Do ic=1,Nc
+                    If (Ncd(n) /= iconf_cur) Then
+                        iconf_cur = Ncd(n)
+                        Call FormConfNeighbors(iconf_cur, idet2, nconf_nb, iconf_nb, icomp_nb)
+                    End If
+                    Do inb=1,nconf_nb
+                        ic=iconf_nb(inb)
+                        icomp=icomp_nb(inb)
+                        k=Mdc(ic)
                         kx=Ndc(ic)
                         If (k+kx > n) kx=n-k
                         If (kx /= 0) Then
-                            Call Gdet(k+1,idet2)
-                            iconf2(1:Ne) = Nh(idet2(1:Ne))
-                            Call CompD(iconf1,iconf2,icomp)
                             skip_emu = (n > Ndemu .and. k >= Ndemu)
                             If (skip_emu) Then
                                 If (icomp == 0) Then
@@ -1384,8 +1395,6 @@ Contains
                                 Else
                                     k=k+kx
                                 End If
-                            Else If (icomp > 2) Then
-                                k=k+kx
                             Else
                                 Do k1=1,kx
                                     k=k+1
@@ -1498,9 +1507,11 @@ Contains
                 End If
             Else
                 ! Multi-process: distribute work to workers, then coordinate.
+                ! nnd is the first determinant of the next chunk; determinant 1 is done by rank 0 below
+                nnd = 2
                 Do an_id = 1, npes - 1
-                   nnd = ndGrowBy*(an_id-1) + 2
                    Call MPI_SEND( nnd, 1, MPI_INTEGER, an_id, send_tag, MPI_COMM_WORLD, mpierr)
+                   nnd = LastDetInChunk(nnd, ndGrowBy) + 1
                 End Do
 
                 n=1
@@ -1552,9 +1563,9 @@ Contains
                     Call MPI_RECV( cntarray, 3, MPI_INTEGER8, MPI_ANY_SOURCE, MPI_ANY_TAG, MPI_COMM_WORLD, status, mpierr)
                     sender = status%MPI_SOURCE
 
-                    If (nnd + ndGrowBy <= Nd) Then
-                        nnd = nnd + ndGrowBy
+                    If (nnd <= Nd) Then
                         Call MPI_SEND( nnd, 1, MPI_INTEGER, sender, send_tag, MPI_COMM_WORLD, mpierr)
+                        nnd = LastDetInChunk(nnd, ndGrowBy) + 1
                     Else
                         msg = -1
                         Call MPI_SEND( msg, 1, MPI_INTEGER, sender, send_tag, MPI_COMM_WORLD, mpierr)
@@ -1570,7 +1581,7 @@ Contains
                     Call FormattedMemSize(statmem, memTotStr)
                     Call FormattedMemSize(memTotalPerCPU, memTotStr2)
 
-                    If (nnd == ndcnt .and. j /= 0) Then
+                    If (nnd > ndcnt .and. j /= 0) Then
                         Call stopTimer(s1, timeStr)
                         Call FormattedMemSize(mem, memStr)
                         Call FormattedMemSize(maxmem, memStr2)
@@ -1637,24 +1648,23 @@ Contains
                 If (nnd == -1) Then
                       Exit
                 Else
-                    If (Nd - nnd < ndGrowBy) Then
-                        endnd = Nd
-                    Else
-                        endnd = nnd+ndGrowBy-1
-                    End If
+                    endnd = LastDetInChunk(nnd, ndGrowBy)
                     cntarray(1)=0
                     Do n=nnd,endnd
                         Call Gdet(n,idet1)
                         If (use_bit_rep) bdet1 = Barr(1:num_ints_bit_rep, n)
                         iconf1(1:Ne) = Nh(idet1(1:Ne))
-                        k=0
-                        Do ic=1,Nc
+                        If (Ncd(n) /= iconf_cur) Then
+                            iconf_cur = Ncd(n)
+                            Call FormConfNeighbors(iconf_cur, idet2, nconf_nb, iconf_nb, icomp_nb)
+                        End If
+                        Do inb=1,nconf_nb
+                            ic=iconf_nb(inb)
+                            icomp=icomp_nb(inb)
+                            k=Mdc(ic)
                             kx=Ndc(ic)
                             If (k+kx > n) kx=n-k
                             If (kx /= 0) Then
-                                Call Gdet(k+1,idet2)
-                                iconf2(1:Ne) = Nh(idet2(1:Ne))
-                                Call CompD(iconf1,iconf2,icomp)
                                 skip_emu = (n > Ndemu .and. k >= Ndemu)
                                 If (skip_emu) Then
                                     If (icomp == 0) Then
@@ -1677,8 +1687,6 @@ Contains
                                     Else
                                         k=k+kx
                                     End If
-                                Else If (icomp > 2) Then
-                                    k=k+kx
                                 Else
                                     Do k1=1,kx
                                         k=k+1
@@ -1769,7 +1777,7 @@ Contains
         Else
             If (npes /= 1) print*, '========== Starting calculation stage of FormH =========='
         End If
-        Deallocate(idet1, idet2, iconf1, iconf2, cntarray)
+        Deallocate(idet1, idet2, iconf1, iconf2, cntarray, iconf_nb, icomp_nb)
 
         ih8=size(Hamil%val, kind=int64)
 
@@ -1826,6 +1834,46 @@ Contains
 
         Return
     End Subroutine FormH
+
+    Subroutine FormConfNeighbors(iconf, idet, nconf_nb, iconf_nb, icomp_nb)
+        ! This subroutine lists configurations ic <= iconf that differ from configuration iconf by at most 2 orbitals.
+        ! All determinants of a configuration give the same CompD result, so the list is formed once per
+        ! configuration instead of once per determinant. iconf1 must hold the orbitals of a determinant of iconf.
+        Use determinants, Only : Gdet, CompD
+        Implicit None
+        Integer, Intent(In)                                 :: iconf
+        Integer, Allocatable, Dimension(:), Intent(InOut)   :: idet
+        Integer, Intent(Out)                                :: nconf_nb
+        Integer, Dimension(:), Intent(InOut)                :: iconf_nb, icomp_nb
+        Integer :: ic, icomp
+
+        nconf_nb = 0
+        Do ic=1,iconf
+            If (Ndc(ic) == 0) Cycle
+            Call Gdet(Mdc(ic)+1, idet)
+            iconf2(1:Ne) = Nh(idet(1:Ne))
+            Call CompD(iconf1, iconf2, icomp)
+            If (icomp <= 2) Then
+                nconf_nb = nconf_nb + 1
+                iconf_nb(nconf_nb) = ic
+                icomp_nb(nconf_nb) = icomp
+            End If
+        End Do
+    End Subroutine FormConfNeighbors
+
+    Integer Function LastDetInChunk(nnd, ndGrowBy)
+        ! This function returns the last determinant of the FormH chunk starting at nnd.
+        ! A chunk holds at most ndGrowBy determinants and never crosses a configuration boundary,
+        ! so a worker forms one neighbor list per chunk.
+        Implicit None
+        Integer, Intent(In) :: nnd, ndGrowBy
+
+        If (nnd > Nd) Then
+            LastDetInChunk = nnd - 1
+        Else
+            LastDetInChunk = min(nnd + ndGrowBy - 1, Mdc(Ncd(nnd)) + Ndc(Ncd(nnd)))
+        End If
+    End Function LastDetInChunk
 
     Real(kind=type_real) function Hmltn(idet, is, nf, i2, i1, j2, j1) 
         ! This function calculates the Hamiltonian matrix element between determinants idet1 and idet2
@@ -1971,7 +2019,8 @@ Contains
             memDvdsn = sizeof(ArrB)+sizeof(Tk)+sizeof(Tj)+sizeof(P)+sizeof(E) &
                 + sizeof(Iconverge)+sizeof(B1)+sizeof(B1_loc)+sizeof(B2)+sizeof(Z1)+sizeof(E1)+sizeof(Jt) &
                 + sizeof(Diag) &
-                + 2_int64 * int(Nd,int64) * int(type_real,int64)  ! col_in+col_out peak per Mxmpy call
+                + 2_int64 * int(Nd,int64) * int(type_real,int64) & ! col_in+col_out peak per Mxmpy call
+                + int(nd_local,int64) * int(Nlv,int64) * int(type_real,int64)  ! stored H*b
             If (kLSJ == 1) memDvdsn = memDvdsn + sizeof(xj)+sizeof(xl)+sizeof(xs)
             Call FormattedMemSize(memDvdsn, memStr)
             Write(*,'(A,A,A)') 'Allocating arrays for Davidson procedure requires ',Trim(memStr),' per rank'
@@ -2187,9 +2236,14 @@ Contains
         Real(type_real)  :: crit, ax, x, xx, vmax, pmax
         Real(dp) :: cnx
         Character(Len=16) :: timeStr
+        ! refresh: compute H*b with Mxmpy(1) this iteration instead of using the rotated copy
+        Logical :: refresh
+        ! Residual norm of each level from Dvdsn
+        Real(type_real), Allocatable :: cnorms(:)
 
         ! Initialize parameters and arrays
         Iconverge = 0
+        Allocate(cnorms(Nlv))
         crit=1.d-6
         ax=1.d0
         cnx=1.d0
@@ -2235,11 +2289,16 @@ Contains
         Do it=1,N_it
             If (mype == 0) Write(77,'(A,I3,A)') '========== Iteration ', it , ' =========='
             If (ax > crit) Then
+                strfmt = '(1X,"** Davidson iteration ",I3," for ",I3," levels **")'
                 If (mype == 0) Then
-                    strfmt = '(1X,"** Davidson iteration ",I3," for ",I3," levels **")'
                     Write( 6,strfmt) it,Nlv
                     Write(11,strfmt) it,Nlv
                 End if
+
+                ! H*b is recomputed on the first iteration and every KRefresh iterations,
+                ! to stop round-off from building up.
+                refresh = it == 1 .or. mod(it-1, KRefresh) == 0
+                If (refresh) Call InvalidateHb
 
                 ! Orthonormalization of Nlv probe vectors
                 Call startTimer(s1)
@@ -2257,7 +2316,12 @@ Contains
                 End If
 
                 ! Mxmpy1 + FormP1
-                Call Mxmpy(1, mpi_type_real, mype)
+                If (refresh) Then
+                    Call Mxmpy(1, mpi_type_real, mype)
+                    Call SaveHb
+                Else
+                    Call LoadHb
+                End If
                 Call FormP(1, vmax, mpi_type_real)
                 If (it == 1 .and. K_prj == 1) Call AvgDiag(mpi_type_real, mype)
                 If (mype==0) Then
@@ -2269,8 +2333,27 @@ Contains
                 Call startTimer(s1)
                 cnx=0.d0
                 Do i=1,Nlv
+                    Call Dvdsn(i, cnx, cnorms(i), mpi_type_real, mype)
+                End Do
+
+                ! All levels look converged with stored H*b: recompute it and check again,
+                ! so convergence is only ever accepted with a freshly computed H*b
+                If (.not. refresh .and. cnx <= Crt4) Then
+                    If (mype==0) Write(77,*) 'Converged with stored H*b; recomputing H*b to confirm'
+                    Call Mxmpy(1, mpi_type_real, mype)
+                    Call SaveHb
+                    Call FormP(1, vmax, mpi_type_real)
+                    cnx=0.d0
+                    Do i=1,Nlv
+                        Call Dvdsn(i, cnx, cnorms(i), mpi_type_real, mype)
+                    End Do
+                End If
+
+                Do i=1,Nlv
+                    Call PrintCnorm(i, cnorms(i), mype)
+                End Do
+                Do i=1,Nlv
                     i1=i+Nlv
-                    Call Dvdsn(i, cnx, mpi_type_real, mype)
                     If (Iconverge(i)==0) Then
                         Call Ortn(i1, ifail, mpi_type_real, mype)
                         If (ifail /= 0) Then
@@ -2284,7 +2367,8 @@ Contains
                     Write(77,*) 'Formation of Nlv additional probe vectors took ' // timeStr
                 End If
 
-                If (K_prj == 1) Then
+                ! No new vectors are needed once all levels have converged
+                If (K_prj == 1 .and. cnx > Crt4) Then
                     Call Prj_J(Nlv+1, Nlv, 2*Nlv+1, 1.d-5, mpi_type_real, mype)
                     Call startTimer(s1)
                     Do i=Nlv+1, 2*Nlv
@@ -2362,6 +2446,9 @@ Contains
                         ax_array(i) = xx
                     End Do
 
+                    ! H times the next vectors, from the same rotation FormB applies
+                    Call RotateHb
+
                     Call startTimer(s1)
                     If (KXIJ > 0) Then
                         If (mod(it, KXIJ) == 0) Then
@@ -2412,6 +2499,9 @@ Contains
                 End If
             End If
         End Do
+
+        Call FreeHb
+        Deallocate(cnorms)
 
         ! Write final eigenvalues and eigenvectors to file CONF.XIJ
         Call WriteFinalXIJ(mype)

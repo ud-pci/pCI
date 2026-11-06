@@ -36,6 +36,9 @@ $ make install
 
 For the LLVM-based Intel compiler, replace ``FC=ifort`` with ``FC=ifx``.
 
+For GNU Fortran, use ``FC=gfortran``.
+OpenMPI must be built with the same compiler as pCI, so use an OpenMPI built with gfortran, such as the one from your Linux distribution.
+
 If LAPACK/MKL is not available, ``pconf`` and ``pine`` will be skipped automatically.
 
 If OpenMPI is not available, omit ``-DMPI_HOME`` and CMake will automatically skip the MPI-parallel programs and build only the serial programs:
@@ -94,6 +97,17 @@ If CMake still detects Intel MPI after correcting the paths, clear the CMake cac
 rm -rf build/*
 ```
 
+### Testing the build
+After ``make install``, run the small regression test from the ``pCI`` directory to check the build:
+```
+$ bash tests/small/run.sh 4
+```
+The argument is the number of MPI ranks (default 1).
+It takes about a minute, compares the results against reference values, and ends with a ``PASS`` or ``FAIL`` line for each comparison.
+It requires OpenMPI, LAPACK/MKL, and Python.
+Executables are taken from ``bin/``; set ``BIN`` to test executables installed elsewhere.
+See ``tests/small/README.md`` for details.
+
 ## Supplementary programs
 
 The `lib/` directory contains supplementary programs that are built separately using Make. These include the all-order (`allcore-ci`, `valsd-ci`, `sdvw-ci`, `second-ci`), RPA (`rpa`, `rpa_dtm`), and QED (`qed_rot`, `qedpot_conf`, `sgc0`) programs. To compile and install all of them to the `bin/` directory:
@@ -102,6 +116,8 @@ The `lib/` directory contains supplementary programs that are built separately u
 $ cd lib
 $ make install
 ```
+
+*These currently require an Intel compiler, since their Makefiles use the Intel-only* `-r8` *flag.*
 
 Individual packages can also be built separately:
 
