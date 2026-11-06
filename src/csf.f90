@@ -986,21 +986,20 @@ Contains
         Integer :: nconf, ncsf, nccj, max_ndcs
         Integer :: iconf, iconf_neq, nci, ndi, jconf, jconf_neq, ncj, ndj, idf
         Integer(Kind=int64) :: numzero
-        Integer :: n, k, jc, jc2, ic, m
+        Integer :: n, k, jc, jc2, ic
         Logical :: skip_emu
         Integer(Kind=int64) :: counter1, counter2
         Integer :: j, mesplit, iconf_local_count
-        Integer :: an_id, nnd, num_done, sender, iconf_task
-        Integer(Kind=int64) :: cntarray(2)
+        Integer :: an_id, num_done, sender, iconf_task
         Integer(Kind=int64) :: ih8_max
         Integer, Parameter    :: nhthr = 8
         Real(dp), Parameter   :: hthr(nhthr) = [1.d-14, 1.d-12, 1.d-10, 1.d-8, 1.d-6, 1.d-5, 1.d-4, 1.d-3]
-        Integer(Kind=int64)   :: hcount(nhthr), ihval
-        Integer :: ihthr
+        Integer(Kind=int64)   :: hcount(nhthr), ihval, nkeep, nkeep_tot
+        Integer :: ihthr, envStat
+        Real(dp) :: hdrop
+        Character(Len=32) :: envStr
         Type(MPI_STATUS) :: status
         Integer, Allocatable, Dimension(:) :: idet1, idet2
-        Integer, Allocatable, Dimension(:) :: iconf_processed
-        Integer :: n_processed
         Integer(Kind=int64) :: val_pos
         Type(IVAccumulator)   :: iva1, iva2
         Integer               :: vaGrowBy
@@ -1031,7 +1030,11 @@ Contains
         If (mype==0) Then
             Write(counterStr,fmt='(I16)') vaGrowBy
             Write(*,'(A)') ' vaGrowBy = '//Trim(AdjustL(counterStr))
-            print*, '========== Starting comparison stage of FormH_sym =========='
+            If (npes == 1) Then
+                print*, '========== Starting comparison stage of FormH_sym =========='
+            Else
+                print*, '========== Estimating row costs of FormH_sym =========='
+            End If
         End If
 
         Call IVAccumulatorInit(iva1, vaGrowBy)
@@ -1051,8 +1054,23 @@ Contains
         Kherr=0
         Kgerr=0
         numzero=0_int64
+        hcount = 0_int64
         Hmin=0.d0
         Hamil%minval = 0.d0
+
+        ! Stored elements with |H| <= hdrop are dropped, diagonal elements excepted. Positions of whole
+        ! interacting blocks are generated, so many values are exact or rounding-level zeros (most of them
+        ! for kCSF=3). hdrop is read from CONF_HDROP (default 1e-12; 0 drops exact zeros only; a negative
+        ! value keeps every element, as before).
+        hdrop = 1.d-12
+        Call Get_Environment_Variable('CONF_HDROP', envStr, status=envStat)
+        If (envStat == 0 .and. Len_Trim(envStr) > 0) Then
+            Read(envStr, *, iostat=envStat) hdrop
+            If (envStat /= 0) Then
+                If (mype == 0) Write(*,'(A)') ' WARNING: CONF_HDROP="'//Trim(envStr)//'" not a number; using 1e-12'
+                hdrop = 1.d-12
+            End If
+        End If
         if (Ksig.EQ.2) then
            iscr=0
            xscr=0
@@ -1142,132 +1160,12 @@ Contains
                                         but available memory was not saved to environment'
             End If
         Else
-            If (mype == 0) Then
-                ! Master: distribute iconf rows dynamically to workers
-                nnd = 1
-                num_done = 0
-                Do an_id = 1, npes - 1
-                    If (nnd <= nconf) Then
-                        Call MPI_SEND(nnd, 1, MPI_INTEGER, an_id, send_tag, MPI_COMM_WORLD, mpierr)
-                        nnd = nnd + 1
-                    Else
-                        Call MPI_SEND(-1, 1, MPI_INTEGER, an_id, send_tag, MPI_COMM_WORLD, mpierr)
-                        num_done = num_done + 1
-                    End If
-                End Do
-
-                Do While (num_done < npes - 1)
-                    Call MPI_RECV(cntarray, 2, MPI_INTEGER8, MPI_ANY_SOURCE, return_tag, MPI_COMM_WORLD, status, mpierr)
-                    sender = status%MPI_SOURCE
-                    NumH_running  = NumH_running  + cntarray(1)
-                    maxme_running = max(maxme_running, cntarray(2))
-
-                    iconf_local_count = iconf_local_count + 1
-                    If (mod(iconf_local_count, mesplit) == 0 .and. j < 10) Then
-                        Call stopTimer(s1, timeStr)
-                        maxmem  = maxme_running * (8_int64 + int(type_real, int64))
-                        statmem_copy = memEstimate + maxmem
-                        statmem = max(memEstimate + memDvdsn - memFormH + maxmem, statmem_copy)
-                        Call FormattedMemSize(NumH_running*(8_int64+int(type_real,int64)), memStr3)
-                        Call FormattedMemSize(maxmem, memStr2)
-                        Call FormattedMemSize(statmem, memTotStr)
-                        Call FormattedMemSize(memTotalPerCPU, memTotStr2)
-                        Write(counterStr,fmt='(I16)') NumH_running
-                        Write(*,'(2X,A,1X,I3,A)'), 'FormH_sym comparison stage:', j*10, '% done in '// trim(timeStr)// '; '// &
-                                                    Trim(AdjustL(counterStr)) // ' elements'
-                        Write(*,'(4X,A)'), 'Memory: (HamiltonianTotal='// trim(memStr3)//', HamiltonianMaxMemPerCore='// trim(memStr2)//')'
-                        If (memTotalPerCPU /= 0 .and. statmem > memTotalPerCPU) Then
-                            Write(*,'(A,A,A,A)'), 'At least '// Trim(memTotStr), ' is required to finish conf, but only ', &
-                                                    Trim(memTotStr2) ,' is available.'
-                            Stop
-                        End If
-                        j = j + 1
-                    End If
-
-                    If (nnd <= nconf) Then
-                        Call MPI_SEND(nnd, 1, MPI_INTEGER, sender, send_tag, MPI_COMM_WORLD, mpierr)
-                        nnd = nnd + 1
-                    Else
-                        Call MPI_SEND(-1, 1, MPI_INTEGER, sender, send_tag, MPI_COMM_WORLD, mpierr)
-                        num_done = num_done + 1
-                    End If
-                End Do
-                maxmem  = maxme_running * (8_int64 + int(type_real, int64))
-                statmem_copy = memEstimate + maxmem
-                statmem = max(memEstimate + memDvdsn - memFormH + maxmem, statmem_copy)
-                Call stopTimer(s1, timeStr)
-                Call FormattedMemSize(NumH_running*(8_int64+int(type_real,int64)), memStr3)
-                Call FormattedMemSize(maxmem, memStr2)
-                Call FormattedMemSize(memStaticArrays, memStr4)
-                Call FormattedMemSize(memDvdsn, memStr5)
-                Call FormattedMemSize(statmem, memStr)
-                Call FormattedMemSize(memTotalPerCPU, memTotStr2)
-                Write(counterStr,fmt='(I16)') NumH_running
-                Write(*,'(2X,A,1X,I3,A)') 'FormH_sym comparison stage:', 100, '% done in '//trim(timeStr)// '; '// &
-                                            Trim(AdjustL(counterStr)) // ' elements'
-                Write(*,'(4X,A)') 'Memory: (HamiltonianTotal='// trim(memStr3)//', HamiltonianMaxMemPerCore='// trim(memStr2)//')'
-                Write(*,'(A)') 'SUMMARY - (total = '// trim(memStr) // ', static = ' // trim(memStr4) &
-                                    // ', davidson = ' // trim(memStr5) &
-                                    // ', Hamiltonian = ' // trim(memStr2) // ')'
-                If (memTotalPerCPU /= 0) Then
-                    If (statmem > memTotalPerCPU) Then
-                        Write(*,'(A,A,A,A)') 'At least '// Trim(memStr), ' is required to finish conf, but only ', &
-                                                Trim(memTotStr2) ,' is available.'
-                        Stop
-                    Else If (statmem < memTotalPerCPU) Then
-                        Write(*,'(A,A,A,A)') 'At least '// Trim(memStr), ' is required to finish conf, and ' , &
-                                                Trim(memTotStr2) ,' is available.'
-                    End If
-                Else
-                    Write(*,'(2X,A,A)') 'At least '// Trim(memStr), ' is required to finish conf, &
-                                            but available memory was not saved to environment'
-                End If
-            Else
-                n_processed = 0
-                Allocate(iconf_processed(nconf))
-                Do
-                    Call MPI_RECV(iconf_task, 1, MPI_INTEGER, 0, MPI_ANY_TAG, MPI_COMM_WORLD, status, mpierr)
-                    If (iconf_task == -1) Exit
-
-                    iconf = iconf_task
-                    n_processed = n_processed + 1
-                    iconf_processed(n_processed) = iconf
-                    ih8_before = ih8
-                    iconf_neq = nc_neq(iconf)
-                    nci = ndcs(iconf_neq)
-                    If (nci /= 0) Then
-                        ndi = ndc(iconf)
-                        do jconf=1,iconf
-                            jconf_neq=nc_neq(jconf)
-                            ncj=ndcs(jconf_neq)
-                            if (ncj.eq.0) cycle
-                            ndj=ndc(jconf)
-                            skip_emu = (jconf > Nemu)
-                            idf=idif(iconf,jconf)
-                            if (idf.gt.2) cycle
-                            If (skip_emu .and. idf > 0) Cycle
-                            do ic=1,nci
-                                jc2=ncj
-                                if (iconf.eq.jconf) jc2=ic
-                                do jc=1,jc2
-                                    If (skip_emu .and. jc /= ic) Cycle
-                                    ih8=ih8+1
-                                    n=ic+mdcs(iconf)
-                                    k=jc+mdcs(jconf)
-                                    Call IVAccumulatorAdd(iva1, n)
-                                    Call IVAccumulatorAdd(iva2, k)
-                                end do
-                            end do
-                        end do
-                    End If
-
-                    cntarray(1) = ih8 - ih8_before
-                    cntarray(2) = ih8
-                    Call MPI_SEND(cntarray, 2, MPI_INTEGER8, 0, return_tag, MPI_COMM_WORLD, mpierr)
-                End Do
-            End If
+            ! MPI: rows are dispatched by estimated cost and formed in one stage
+            Call dynamic_stage
         End If
-        
+
+        ! ===================== CALCULATION STAGE (serial path) =====================
+        If (npes == 1) Then
         Call MPI_AllReduce(ih8, NumH, 1, MPI_INTEGER8, MPI_SUM, MPI_COMM_WORLD, mpierr)
         Call MPI_AllReduce(ih8, ih8_max, 1, MPI_INTEGER8, MPI_MAX, MPI_COMM_WORLD, mpierr)
 
@@ -1276,7 +1174,6 @@ Contains
         Call IVAccumulatorCopy(iva2, Hamil%col, counter2)
         Call IVAccumulatorReset(iva2)
         
-        ! ===================== CALCULATION STAGE =====================
         Allocate(Hamil%val(ih8))
         If (mype == 0) Then
             print*, '========== Starting calculation stage of FormH_sym =========='
@@ -1287,7 +1184,6 @@ Contains
         val_pos = 0_int64
         Hmin = 0.d0
         Hamil%minval = 0.d0
-        If (npes == 1) Then
             do iconf=1,nconf
                 If (ih8 > 0 .and. val_pos * 10 / ih8 >= int(j, int64) .and. j <= 10) Then
                     Call stopTimer(s1, timeStr)
@@ -1348,70 +1244,6 @@ Contains
                 Call stopTimer(s1, timeStr)
                 Write(*,'(2X,A,1X,I3,A)') 'FormH_sym calculation stage:', 100, '% done in '// trim(timeStr)
             End If
-        Else If (mype /= 0) Then
-            do m = 1, n_processed
-                iconf = iconf_processed(m)
-                iconf_neq = nc_neq(iconf)
-                nci = ndcs(iconf_neq)
-                if (nci /= 0) then
-                    ndi = ndc(iconf)
-                    do jconf=1,iconf
-                        jconf_neq=nc_neq(jconf)
-                        ncj=ndcs(jconf_neq)
-                        if (ncj.eq.0) cycle
-                        ndj=ndc(jconf)
-                        skip_emu = (jconf > Nemu)
-                        idf=idif(iconf,jconf)
-                        if (idf.gt.2) cycle
-                        If (skip_emu .and. idf > 0) Cycle  
-                        If (skip_emu) Then
-                            Do ic=1,nci
-                                val_pos = val_pos + 1
-                                hij = Eav(iconf)
-                                Hamil%val(val_pos) = hij
-                                If (hij /= 0.d0) Then
-                                    n=ic+mdcs(iconf)
-                                    If (n == 1) Hmin = hij
-                                    If (hij < Hmin) Hmin = hij
-                                    Hamil%minval = Hmin
-                                Else
-                                    numzero = numzero + 1
-                                End If
-                            End Do
-                        Else
-                            Call compute_zzc_block(iconf, jconf, idf, nci, ndi, ncj, ndj, iconf_neq, jconf_neq, ccj, zzc, buf, idet1, idet2)
-                            do ic=1,nci
-                                jc2=ncj
-                                if (iconf.eq.jconf) jc2=ic
-                                do jc=1,jc2
-                                    val_pos = val_pos + 1
-                                    hij = zzc(ic,jc)
-                                    Hamil%val(val_pos) = hij
-                                    if (hij.NE.0.d0) then
-                                        n=ic+mdcs(iconf)
-                                        k=jc+mdcs(jconf)
-                                        if (n.EQ.1.AND.k.EQ.1) Hmin=hij
-                                        if (n.EQ.k.AND.hij.LT.Hmin) Hmin=hij
-                                        Hamil%minval = Hmin
-                                    else
-                                        numzero=numzero+1
-                                    end if
-                                end do
-                            end do
-                        End If
-                    end do
-                end if
-                If (ih8 == ih8_max .and. ih8 > 0 .and. val_pos * 10 / ih8 >= int(j, int64) .and. j <= 10) Then
-                    Call stopTimer(s1, timeStr)
-                    Write(*,'(2X,A,1X,I3,A)') 'FormH_sym calculation stage:', j*10, '% done in '// trim(timeStr)
-                    j = j + 1
-                End If
-            end do
-            If (ih8 == ih8_max .and. ih8 > 0 .and. j == 10) Then
-                Call stopTimer(s1, timeStr)
-                Write(*,'(2X,A,1X,I3,A)') 'FormH_sym calculation stage:', 100, '% done in '// trim(timeStr)
-            End If
-            Deallocate(iconf_processed)
         End If
 
         memEstimate = memEstimate + ih8_max * 16
@@ -1424,13 +1256,36 @@ Contains
         
         ! Size distribution of the stored elements: what a threshold on H would keep. All elements of an
         ! interacting block are stored, so this count shows the sparsity of the CSF basis that NumH hides.
-        hcount = 0_int64
-        Do ihval = 1_int64, ih8
-            Do ihthr = 1, nhthr
-                If (Abs(Hamil%val(ihval)) > hthr(ihthr)) hcount(ihthr) = hcount(ihthr) + 1_int64
+        ! (the MPI path counts them in dynamic_stage, before dropping)
+        If (npes == 1) Then
+            Do ihval = 1_int64, ih8
+                Do ihthr = 1, nhthr
+                    If (Abs(Hamil%val(ihval)) > hthr(ihthr)) hcount(ihthr) = hcount(ihthr) + 1_int64
+                End Do
             End Do
-        End Do
+        End If
         Call MPI_AllReduce(MPI_IN_PLACE, hcount, nhthr, MPI_INTEGER8, MPI_SUM, MPI_COMM_WORLD, mpierr)
+
+        ! Serial path: drop the stored elements with |H| <= hdrop, diagonal elements excepted (the MPI path
+        ! drops them as they are formed, in dynamic_stage).
+        ! (row and col are not allocated on a rank without elements)
+        If (npes == 1 .and. hdrop >= 0.d0 .and. ih8 > 0_int64) Then
+            nkeep = 0_int64
+            Do ihval = 1_int64, ih8
+                If (Abs(Hamil%val(ihval)) > hdrop .or. Hamil%row(ihval) == Hamil%col(ihval)) Then
+                    nkeep = nkeep + 1_int64
+                    Hamil%row(nkeep) = Hamil%row(ihval)
+                    Hamil%col(nkeep) = Hamil%col(ihval)
+                    Hamil%val(nkeep) = Hamil%val(ihval)
+                End If
+            End Do
+            ! shrink the arrays so that the memory is returned before RedistributeHamCSR
+            Call resize_int(Hamil%row, nkeep, nkeep)
+            Call resize_int(Hamil%col, nkeep, nkeep)
+            Call resize_real(Hamil%val, nkeep, nkeep)
+            ih8 = nkeep
+        End If
+        Call MPI_AllReduce(ih8, nkeep_tot, 1, MPI_INTEGER8, MPI_SUM, MPI_COMM_WORLD, mpierr)
 
         If (mype == 0) print*, '========== Formation of Hamiltonian matrix completed =========='
 
@@ -1456,6 +1311,16 @@ Contains
                 Write( 6,'(4X,"NumH(|H| > ",ES7.0,") = ",A)') hthr(ihthr), Trim(AdjustL(counterStr))
                 Write(11,'(4X,"NumH(|H| > ",ES7.0,") = ",A)') hthr(ihthr), Trim(AdjustL(counterStr))
             End Do
+
+            ! Number of elements kept for the Davidson procedure
+            Write(counterStr,fmt='(I16)') nkeep_tot
+            If (hdrop >= 0.d0) Then
+                Write( 6,'(4X,"NumH kept (|H| > ",ES8.1," or diagonal) = ",A)') hdrop, Trim(AdjustL(counterStr))
+                Write(11,'(4X,"NumH kept (|H| > ",ES8.1," or diagonal) = ",A)') hdrop, Trim(AdjustL(counterStr))
+            Else
+                Write( 6,'(4X,"NumH kept (all stored, CONF_HDROP < 0) = ",A)') Trim(AdjustL(counterStr))
+                Write(11,'(4X,"NumH kept (all stored, CONF_HDROP < 0) = ",A)') Trim(AdjustL(counterStr))
+            End If
         End If
 
         deallocate(buf)
@@ -1466,7 +1331,266 @@ Contains
             Call stopTimer(stot, timeStr)
             write(*,'(2X,A)') 'TIMING >>> FormH_sym took '// trim(timeStr) // ' to complete'
         End If
+
+    Contains
+
+        Subroutine dynamic_stage
+            ! MPI path of formh_sym. First the cost of every configuration row is estimated (the ranks share
+            ! the rows, then sum). The master then sends rows to the workers in order of decreasing cost, each
+            ! to the next worker that becomes free, and a worker forms the positions and values of a row at
+            ! once, keeping |H| > hdrop and the diagonal (keep_element). Largest-first dynamic dispatch
+            ! bounds the finishing time by the average load plus the cost of one row and adapts to ranks of
+            ! different speed; the old scheme handed out rows in order 1..nconf (the largest last) by the
+            ! speed of a cheap comparison pass and kept that split for the expensive stage.
+            ! Every CSF row is still formed by one rank in jconf order, so after RedistributeHamCSR the
+            ! matrix is the same as with the old dispatch, for the same hdrop.
+            ! Cost model of an (iconf, jconf) block (a proxy in units of about one operation, not timed):
+            !   ndi*nci*ncj                  zzc update
+            !   + fpre*ndi*ndj*(ncj + cpair)   prescreened determinant pairs: Hmatrix and the buf update
+            ! fpre = 0.006 is a typical fraction of pairs the spectator prescreen keeps for idif = 0, 1
+            ! and 2; cpair is the cost of one Hmatrix call relative to one multiply-add.
+            Real(dp), Parameter :: fpre = 6.d-3, cpair = 1.d2
+            Real(dp), Allocatable :: rcost(:)
+            Integer(Kind=int64), Allocatable :: rcnt(:), okey(:)
+            Integer, Allocatable :: order(:)
+            Integer(Kind=int64) :: msg(3), rcnt_max, bound
+            Real(dp) :: cost_tot, cost_done
+            Integer :: nrow, irow
+
+            ! ---- cost and element count per row ----
+            Call startTimer(s1)
+            Call IVAccumulatorReset(iva1)   ! not used on this path
+            Call IVAccumulatorReset(iva2)
+            Allocate(rcost(nconf), rcnt(nconf))
+            rcost = 0.d0
+            rcnt = 0_int64
+            Do iconf = mype + 1, nconf, npes
+                iconf_neq = nc_neq(iconf)
+                nci = ndcs(iconf_neq)
+                If (nci == 0) Cycle
+                ndi = ndc(iconf)
+                Do jconf = 1, iconf
+                    jconf_neq = nc_neq(jconf)
+                    ncj = ndcs(jconf_neq)
+                    If (ncj == 0) Cycle
+                    ndj = ndc(jconf)
+                    skip_emu = (jconf > Nemu)
+                    idf = idif(iconf, jconf)
+                    If (idf > 2) Cycle
+                    If (skip_emu .and. idf > 0) Cycle
+                    If (skip_emu) Then
+                        rcnt(iconf) = rcnt(iconf) + nci
+                        rcost(iconf) = rcost(iconf) + nci
+                    Else
+                        If (iconf == jconf) Then
+                            rcnt(iconf) = rcnt(iconf) + Int(nci, int64) * (nci + 1) / 2
+                        Else
+                            rcnt(iconf) = rcnt(iconf) + Int(nci, int64) * ncj
+                        End If
+                        rcost(iconf) = rcost(iconf) + Real(ndi, dp) * nci * ncj &
+                                       + fpre * Real(ndi, dp) * ndj * (ncj + cpair)
+                    End If
+                End Do
+            End Do
+            Call MPI_AllReduce(MPI_IN_PLACE, rcost, nconf, MPI_DOUBLE_PRECISION, MPI_SUM, MPI_COMM_WORLD, mpierr)
+            Call MPI_AllReduce(MPI_IN_PLACE, rcnt, nconf, MPI_INTEGER8, MPI_SUM, MPI_COMM_WORLD, mpierr)
+            NumH = Sum(rcnt)
+            rcnt_max = Maxval(rcnt)
+
+            If (mype == 0) Then
+                ! before dropping: total, and the dynamic-dispatch bound per worker (average + largest row)
+                bound = NumH / (npes - 1) + rcnt_max
+                maxmem = bound * (8_int64 + Int(type_real, int64))
+                statmem_copy = memEstimate + maxmem
+                statmem = Max(memEstimate + memDvdsn - memFormH + maxmem, statmem_copy)
+                Call stopTimer(s1, timeStr)
+                Call FormattedMemSize(NumH * (8_int64 + Int(type_real, int64)), memStr3)
+                Call FormattedMemSize(maxmem, memStr2)
+                Call FormattedMemSize(statmem, memStr)
+                Call FormattedMemSize(memTotalPerCPU, memTotStr2)
+                Write(counterStr, fmt='(I16)') NumH
+                Write(*,'(2X,A)') 'FormH_sym row costs estimated in '//Trim(timeStr)//'; '// &
+                                  Trim(AdjustL(counterStr))//' elements before dropping'
+                Write(*,'(4X,A)') 'Memory before dropping: (HamiltonianTotal='//Trim(memStr3)// &
+                                  ', HamiltonianMaxMemPerCore <= '//Trim(memStr2)//')'
+                If (memTotalPerCPU /= 0 .and. statmem > memTotalPerCPU) Then
+                    Write(*,'(A)') ' WARNING: up to '//Trim(memStr)//' per rank if nothing is dropped; '// &
+                                   Trim(memTotStr2)//' available. The run stops if the kept elements exceed it.'
+                End If
+                Write(*,'(A)') ' ========== Starting calculation stage of FormH_sym (rows by decreasing cost) =========='
+            End If
+
+            Call startTimer(s1)
+            If (mype == 0) Then
+                ! ---- master: rows by decreasing estimated cost, to the next free worker ----
+                Allocate(order(nconf), okey(nconf))
+                nrow = 0
+                Do iconf = 1, nconf
+                    If (rcnt(iconf) == 0_int64) Cycle
+                    nrow = nrow + 1
+                    order(nrow) = iconf
+                    okey(nrow) = -Nint(rcost(iconf), int64)
+                End Do
+                Call sort_hash(nrow, okey, order)
+                cost_tot = Sum(rcost)
+                cost_done = 0.d0
+                NumH_running = 0_int64
+                maxme_running = 0_int64
+                j = 1
+                irow = 0
+                num_done = 0
+                Do an_id = 1, npes - 1
+                    If (irow < nrow) Then
+                        irow = irow + 1
+                        Call MPI_SEND(order(irow), 1, MPI_INTEGER, an_id, send_tag, MPI_COMM_WORLD, mpierr)
+                    Else
+                        Call MPI_SEND(-1, 1, MPI_INTEGER, an_id, send_tag, MPI_COMM_WORLD, mpierr)
+                        num_done = num_done + 1
+                    End If
+                End Do
+                Do While (num_done < npes - 1)
+                    ! msg = (row, elements kept from it, elements kept on that worker so far)
+                    Call MPI_RECV(msg, 3, MPI_INTEGER8, MPI_ANY_SOURCE, return_tag, MPI_COMM_WORLD, status, mpierr)
+                    sender = status%MPI_SOURCE
+                    cost_done = cost_done + rcost(msg(1))
+                    NumH_running = NumH_running + msg(2)
+                    maxme_running = Max(maxme_running, msg(3))
+                    maxmem = maxme_running * (8_int64 + Int(type_real, int64))
+                    statmem = Max(memEstimate + memDvdsn - memFormH + maxmem, memEstimate + maxmem)
+                    If (memTotalPerCPU /= 0 .and. statmem > memTotalPerCPU) Then
+                        Call FormattedMemSize(statmem, memStr)
+                        Call FormattedMemSize(memTotalPerCPU, memTotStr2)
+                        Write(*,'(A)') 'At least '//Trim(memStr)//' is required to finish conf, but only '// &
+                                       Trim(memTotStr2)//' is available.'
+                        Call MPI_Abort(MPI_COMM_WORLD, 1, mpierr)
+                    End If
+                    Do While (j <= 10 .and. cost_done >= cost_tot * j / 10.d0 * (1.d0 - 1.d-9))
+                        Call stopTimer(s1, timeStr)
+                        Call FormattedMemSize(NumH_running * (8_int64 + Int(type_real, int64)), memStr3)
+                        Call FormattedMemSize(maxmem, memStr2)
+                        Write(counterStr, fmt='(I16)') NumH_running
+                        Write(*,'(2X,A,1X,I3,A)') 'FormH_sym calculation stage:', j*10, '% of estimated cost done in '// &
+                                                  Trim(timeStr)//'; '//Trim(AdjustL(counterStr))//' elements kept'
+                        Write(*,'(4X,A)') 'Memory: (HamiltonianTotal='//Trim(memStr3)// &
+                                          ', HamiltonianMaxMemPerCore='//Trim(memStr2)//')'
+                        j = j + 1
+                    End Do
+                    If (irow < nrow) Then
+                        irow = irow + 1
+                        Call MPI_SEND(order(irow), 1, MPI_INTEGER, sender, send_tag, MPI_COMM_WORLD, mpierr)
+                    Else
+                        Call MPI_SEND(-1, 1, MPI_INTEGER, sender, send_tag, MPI_COMM_WORLD, mpierr)
+                        num_done = num_done + 1
+                    End If
+                End Do
+                Deallocate(order, okey)
+                ih8 = 0_int64
+                Allocate(Hamil%val(0))
+            Else
+                ! ---- worker: form the rows it is sent ----
+                ih8 = 0_int64
+                Allocate(Hamil%row(2**20), Hamil%col(2**20), Hamil%val(2**20))
+                Do
+                    Call MPI_RECV(iconf_task, 1, MPI_INTEGER, 0, MPI_ANY_TAG, MPI_COMM_WORLD, status, mpierr)
+                    If (iconf_task == -1) Exit
+                    iconf = iconf_task
+                    ih8_before = ih8
+                    iconf_neq = nc_neq(iconf)
+                    nci = ndcs(iconf_neq)
+                    ndi = ndc(iconf)
+                    Do jconf = 1, iconf
+                        jconf_neq = nc_neq(jconf)
+                        ncj = ndcs(jconf_neq)
+                        If (ncj == 0) Cycle
+                        ndj = ndc(jconf)
+                        skip_emu = (jconf > Nemu)
+                        idf = idif(iconf, jconf)
+                        If (idf > 2) Cycle
+                        If (skip_emu .and. idf > 0) Cycle
+                        If (skip_emu) Then
+                            Do ic = 1, nci
+                                n = ic + mdcs(iconf)
+                                Call keep_element(n, n, Eav(iconf))
+                            End Do
+                        Else
+                            Call compute_zzc_block(iconf, jconf, idf, nci, ndi, ncj, ndj, iconf_neq, jconf_neq, &
+                                                   ccj, zzc, buf, idet1, idet2)
+                            Do ic = 1, nci
+                                jc2 = ncj
+                                If (iconf == jconf) jc2 = ic
+                                Do jc = 1, jc2
+                                    Call keep_element(ic + mdcs(iconf), jc + mdcs(jconf), zzc(ic,jc))
+                                End Do
+                            End Do
+                        End If
+                    End Do
+                    msg = [Int(iconf, int64), ih8 - ih8_before, ih8]
+                    Call MPI_SEND(msg, 3, MPI_INTEGER8, 0, return_tag, MPI_COMM_WORLD, mpierr)
+                End Do
+                Call resize_int(Hamil%row, ih8, ih8)
+                Call resize_int(Hamil%col, ih8, ih8)
+                Call resize_real(Hamil%val, ih8, ih8)
+            End If
+            Call MPI_AllReduce(ih8, ih8_max, 1, MPI_INTEGER8, MPI_MAX, MPI_COMM_WORLD, mpierr)
+            If (mype == 0) Then
+                Call stopTimer(s1, timeStr)
+                Write(*,'(2X,A)') 'FormH_sym calculation stage: all rows done in '//Trim(timeStr)
+            End If
+            Deallocate(rcost, rcnt)
+        End Subroutine dynamic_stage
+
+        Subroutine keep_element(n, k, hij)
+            ! Count the element (numzero, hcount) and append it to Hamil unless |H| <= hdrop off the diagonal
+            Integer, Intent(In)  :: n, k
+            Real(dp), Intent(In) :: hij
+            Real(type_real) :: hv
+            Integer :: it
+            Integer(Kind=int64) :: cap
+
+            hv = Real(hij, type_real)
+            If (hij == 0.d0) numzero = numzero + 1_int64
+            Do it = 1, nhthr
+                If (Abs(hv) > hthr(it)) hcount(it) = hcount(it) + 1_int64
+            End Do
+            If (hdrop >= 0.d0 .and. Abs(hv) <= hdrop .and. n /= k) Return
+            If (ih8 == Size(Hamil%val, kind=int64)) Then
+                cap = Max(2_int64**20, ih8 + ih8 / 2)
+                Call resize_int(Hamil%row, cap, ih8)
+                Call resize_int(Hamil%col, cap, ih8)
+                Call resize_real(Hamil%val, cap, ih8)
+            End If
+            ih8 = ih8 + 1_int64
+            Hamil%row(ih8) = n
+            Hamil%col(ih8) = k
+            Hamil%val(ih8) = hv
+        End Subroutine keep_element
     End Subroutine formh_sym
+
+    Subroutine resize_int(a, n, nused)
+        ! Reallocate a to n elements, keeping a(1:nused)
+        Implicit None
+        Integer, Allocatable, Intent(InOut) :: a(:)
+        Integer(Kind=int64), Intent(In) :: n, nused
+        Integer, Allocatable :: t(:)
+        If (.not. Allocated(a)) Return
+        If (Size(a, kind=int64) == n) Return
+        Allocate(t(n))
+        t(1:nused) = a(1:nused)
+        Call Move_Alloc(t, a)
+    End Subroutine resize_int
+
+    Subroutine resize_real(a, n, nused)
+        ! Reallocate a to n elements, keeping a(1:nused)
+        Implicit None
+        Real(type_real), Allocatable, Intent(InOut) :: a(:)
+        Integer(Kind=int64), Intent(In) :: n, nused
+        Real(type_real), Allocatable :: t(:)
+        If (.not. Allocated(a)) Return
+        If (Size(a, kind=int64) == n) Return
+        Allocate(t(n))
+        t(1:nused) = a(1:nused)
+        Call Move_Alloc(t, a)
+    End Subroutine resize_real
 
     Subroutine compute_zzc_block(iconf, jconf, idf, nci, ndi, ncj, ndj, iconf_neq, jconf_neq, ccj, zzc, buf, idet1, idet2)
         ! Compute the CSF-level matrix element block zzc(nci,ncj) for a given (iconf, jconf) pair.
