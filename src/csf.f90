@@ -1,7 +1,7 @@
 Module csf
 
     Use conf_variables
-    Use determinants, Only : Rspq
+    Use determinants, Only : Rspq, Ndet
     Use formj2, Only : Plj
     Use wigner, Only : FJ3
     Use mpi_f08, Only : MPI_Win, MPI_Comm
@@ -10,7 +10,11 @@ Module csf
 
     Private
 
-    Public :: jbasis_init, jbasis, nonequiv_conf, formh_sym, unsym, reorder_det, idif, ccj_free, ccj_bytes_rank
+    Public :: jbasis_init, jbasis, nonequiv_conf, formh_sym, unsym, restore_det_order, idif, ccj_free, ccj_bytes_rank
+
+    ! Shell order of CONF.INP (nip, nq), saved by nonequiv_conf before it permutes the members of each
+    ! class; restore_det_order puts it back after unsym
+    Integer, Allocatable :: nip_input(:), nq_input(:)
 
     ! CSF coefficients of all nonequivalent configurations (C in H_CSF = C^T H C), double precision.
     ! By default one copy per node in an MPI-3 shared-memory window (ccj_allocate); with CONF_CCJ_SHARED=0
@@ -958,6 +962,8 @@ Contains
 
         Allocate(ni_conf(nconf), nf_conf(nconf), nc_neq(nconf), ind_nj(Ns))
         nfixed = 0
+        nip_input = nip
+        nq_input  = nq
 
         do iconf=1,nconf
           ni_conf(iconf)=nc0(iconf)+1
@@ -2293,58 +2299,165 @@ Contains
         ccj_alloc = .False.
         ccj_shared = .False.
     End Subroutine ccj_free
-    Subroutine reorder_det(nconf,det_arr,det_arr_orig)
+
+    Subroutine restore_det_order
+        ! nonequiv_conf permutes the shells of class members, so Det_List, jbasis and unsym work with the
+        ! determinants of the permuted shell order, and after unsym ArrB(1:Nd,1:Nlv) refers to that order.
+        ! pdtm rebuilds the determinants from CONF.INP. This routine restores the CONF.INP shell order
+        ! (nip, nq, Nq0) and permutes the rows of ArrB within each changed configuration, so that they refer
+        ! to the list that Det_List builds from CONF.INP (the kCSF=0 list). Both lists hold the same
+        ! determinants with sorted electrons and are matched by sorting. The caller then rebuilds Iarr with
+        ! Det_List and rewrites CONF.DET. Runs on the master only.
+        Use mpi_f08
         Implicit None
-        Integer :: nconf
-        Integer, Allocatable, Dimension(:,:) :: det_arr, det_arr_orig
+        Integer :: ic, ndi, n0, k, nmoved, ierr, i1, i2
+        Integer, Allocatable :: dperm(:,:), dorig(:,:), pp(:), po(:)
+        Real(type_real), Allocatable :: tmp(:,:)
+        Character(Len=256) :: strfmt
 
-        Integer :: iconf, ndi, n1, n2, n, i, k1, k2, k, nf, is, ia, ib, ic, id, ilev
-        Integer, Allocatable, Dimension(:) :: idet1, idet2
-        Real(dp) :: t
-
-        If (.not. Allocated(idet1)) Allocate(idet1(Ne))
-        If (.not. Allocated(idet2)) Allocate(idet2(Ne))
-
-        Do iconf=1,nconf
-            ndi=ndc(iconf)
+        If (.not. Allocated(nip_input)) Return
+        nmoved = 0
+        Do ic = 1, Nc
+            i1 = ni_conf(ic)
+            i2 = nf_conf(ic)
+            If (All(nip(i1:i2) == nip_input(i1:i2)) .and. All(nq(i1:i2) == nq_input(i1:i2))) Cycle
+            ndi = Ndc(ic)
+            If (ndi > 0) Call conf_dets(ic, ndi, dperm)
+            nip(i1:i2) = nip_input(i1:i2)
+            nq(i1:i2)  = nq_input(i1:i2)
+            Call set_nq0(ic)
             If (ndi == 0) Cycle
-            n1=mdc(iconf)+1
-            n2=n1+ndc(iconf)-1
-            Outer: Do n=n1,n2
-                Do i=1,ne
-                    idet1(i)=det_arr_orig(i,n)
-                End Do
-                k1=mdc(iconf)+1
-                k2=k1+ndc(iconf)-1
-                Inner: Do k=k1,k2
-                    Do i=1,ne
-                        idet2(i)=det_arr(i,k)
-                    End Do
-                    Call Rspq(idet1,idet2,is,nf,ia,ic,ib,id)
-                    If (nf /= 0) Cycle Inner
-                    If (is /= 1) Then
-                        Write(*,*) '  Incorrect sign in subroutine reorder'
-                        Write(*,*) '  Det number=',n
-                        Stop
-                    End If
-                    If (k == n) Cycle Outer
-                    Do i=1,ne
-                        id=det_arr(i,n)
-                        det_arr(i,n)=det_arr(i,k)
-                        det_arr(i,k)=id
-                    End Do
-                    Do ilev=1,Nlv
-                        t=ArrB(n,ilev)
-                        ArrB(n,ilev)=ArrB(k,ilev)
-                        ArrB(k,ilev)=t
-                    End Do
-                    Cycle Outer
-                End Do Inner
-                Stop 'Error in subroutine reorder !!!'
-            End Do Outer
+            Call conf_dets(ic, ndi, dorig)
+            Call sort_cols(dperm, pp)
+            Call sort_cols(dorig, po)
+            Do k = 1, ndi
+                If (Any(dperm(:,pp(k)) /= dorig(:,po(k)))) Call fail(ic)
+            End Do
+            n0 = Mdc(ic)
+            tmp = ArrB(n0+1:n0+ndi, 1:Nlv)
+            Do k = 1, ndi
+                ArrB(n0+po(k), 1:Nlv) = tmp(pp(k), 1:Nlv)
+            End Do
+            nmoved = nmoved + 1
         End Do
+        nip = nip_input
+        nq  = nq_input
+        Deallocate(nip_input, nq_input)
 
-    End Subroutine reorder_det
+        strfmt = '(4x,"restore_det_order: determinant order of ",i0," configurations restored to CONF.INP")'
+        write( *,strfmt) nmoved
+        write(11,strfmt) nmoved
+
+    Contains
+
+        Subroutine conf_dets(ic, ndi, d)
+            ! Determinants of configuration ic with M = Mj, in the order of Det_List, electrons sorted
+            Integer, Intent(In) :: ic, ndi
+            Integer, Allocatable, Intent(InOut) :: d(:,:)
+            Integer, Allocatable :: idet(:)
+            Integer :: n, a, b, t
+            Logical :: fin
+            If (Allocated(d)) Deallocate(d)
+            Allocate(d(Ne,ndi), idet(Ne))
+            n = 0
+            fin = .True.
+            Call Ndet(ic, fin, idet)
+            Do While (.not. fin)
+                If (M == Mj) Then
+                    n = n + 1
+                    If (n > ndi) Call fail(ic)
+                    ! sort a copy: Ndet builds the next determinant from idet
+                    d(:,n) = idet
+                    Do a = 2, Ne
+                        t = d(a,n)
+                        b = a - 1
+                        Do While (b >= 1)
+                            If (d(b,n) <= t) Exit
+                            d(b+1,n) = d(b,n)
+                            b = b - 1
+                        End Do
+                        d(b+1,n) = t
+                    End Do
+                End If
+                Call Ndet(ic, fin, idet)
+            End Do
+            If (n /= ndi) Call fail(ic)
+            Deallocate(idet)
+        End Subroutine conf_dets
+
+        Subroutine set_nq0(ic)
+            ! Nq0 = number of electrons before each shell position of configuration ic (as in Dinit)
+            Integer, Intent(In) :: ic
+            Integer :: i, n
+            n = 0
+            Do i = ni_conf(ic), nf_conf(ic)
+                Nq0(i) = n
+                n = n + nq(i)
+            End Do
+        End Subroutine set_nq0
+
+        Subroutine sort_cols(d, p)
+            ! Index p that orders the columns of d lexicographically (bottom-up merge sort)
+            Integer, Intent(In) :: d(:,:)
+            Integer, Allocatable, Intent(InOut) :: p(:)
+            Integer, Allocatable :: w(:)
+            Integer :: n, width, lo, mid, hi, i, j, k
+            n = Size(d, 2)
+            If (Allocated(p)) Deallocate(p)
+            Allocate(p(n), w(n))
+            Do i = 1, n
+                p(i) = i
+            End Do
+            width = 1
+            Do While (width < n)
+                lo = 1
+                Do While (lo <= n)
+                    mid = Min(lo+width-1, n)
+                    hi  = Min(lo+2*width-1, n)
+                    i = lo
+                    j = mid + 1
+                    k = lo
+                    Do While (i <= mid .and. j <= hi)
+                        If (col_le(d, p(i), p(j))) Then
+                            w(k) = p(i)
+                            i = i + 1
+                        Else
+                            w(k) = p(j)
+                            j = j + 1
+                        End If
+                        k = k + 1
+                    End Do
+                    w(k:k+mid-i) = p(i:mid)
+                    k = k + mid - i + 1
+                    w(k:k+hi-j) = p(j:hi)
+                    lo = lo + 2*width
+                End Do
+                p = w
+                width = 2*width
+            End Do
+            Deallocate(w)
+        End Subroutine sort_cols
+
+        Logical Function col_le(d, a, b)
+            Integer, Intent(In) :: d(:,:), a, b
+            Integer :: r
+            col_le = .True.
+            Do r = 1, Size(d, 1)
+                If (d(r,a) /= d(r,b)) Then
+                    col_le = d(r,a) < d(r,b)
+                    Return
+                End If
+            End Do
+        End Function col_le
+
+        Subroutine fail(ic)
+            Integer, Intent(In) :: ic
+            write( *,'(4x,a,i0)') 'ERROR: restore_det_order: determinant lists differ for configuration ', ic
+            write(11,'(4x,a,i0)') 'ERROR: restore_det_order: determinant lists differ for configuration ', ic
+            Call MPI_Abort(MPI_COMM_WORLD, 1, ierr)
+        End Subroutine fail
+
+    End Subroutine restore_det_order
 
     Integer Function idif(iconf,jconf)
         Implicit None

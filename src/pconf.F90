@@ -54,7 +54,7 @@ Program pconf
     ! - - - - - - - - - - - - - - - - - - - - - - - - -
     Use conf_variables
     Use mpi_f08
-    Use csf, Only : jbasis_init, jbasis, nonequiv_conf, formh_sym, unsym, reorder_det, ccj_free, ccj_bytes_rank
+    Use csf, Only : jbasis_init, jbasis, nonequiv_conf, formh_sym, unsym, restore_det_order, ccj_free, ccj_bytes_rank
     use determinants, only : Wdet, calcNd0, Dinit, Det_Number, Det_List, Jterm, Rdet, bits_per_int, &
                             Barr, FormBarr, convert_int_rep_to_bit_rep, num_ints_bit_rep
     Use integrals, only : Rint, BuildGauntLUT, BuildHintLUT, BuildHintSLUT, BuildGintHash, BuildGintSHash, BuildISLUT
@@ -75,7 +75,6 @@ Program pconf
     Integer(kind=int64) :: start_time, mem_int, mem_bit
     Character(Len=255)  :: strfmt
     Character(Len=16)   :: timeStr, memStr1, memStr2
-    Integer, Allocatable, Dimension(:,:) :: Iarr_orig
     Real(dp), Allocatable, Dimension(:) :: xj, xl, xs, ax_array
 
     Logical :: use_bit_rep = .false., mem_check_passed = .false., shouldForceBitDet, bitDetEnvSet
@@ -277,10 +276,19 @@ Program pconf
         End If
         If (mype == 0) Then
             Call unsym(ncsf,Nc,nccj)
-            Call WriteXIJ
+            ! back to the determinant order of CONF.INP, which pdtm rebuilds (ArrB rows are permuted)
+            Call restore_det_order
         End If
         ! collective: the shared ccj window is freed on every node
         Call ccj_free
+        If (mype == 0) Then
+            ! CONF.DET was written in the permuted order before jbasis; rewrite it in the CONF.INP order
+            If (Allocated(Iarr)) Deallocate(Iarr)
+            Allocate(Iarr(Ne,Nd))
+            Call Det_List(Iarr)
+            Call Wdet('CONF.DET')
+            Call WriteXIJ
+        End If
     End If
 
     ! If ArrB is still distributed (kCSF==0 path skipped the reallocation above),
