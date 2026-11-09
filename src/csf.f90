@@ -939,16 +939,25 @@ Contains
     End Subroutine build_j2
 
     Subroutine nonequiv_conf(nconf)
+        ! Groups the configurations into classes with the same multiset of (l, j, q) and permutes the
+        ! shells of every later member of a class (nip, nq) so that each position has the same (l, j, q)
+        ! as in the class representative. The CSF coefficients of the representative are then reused for
+        ! the member, so this position match is required. The original permutation loop can fail when a
+        ! class holds two pairs of same-type shells; such members are
+        ! redone with a first-match loop. Unaffected members keep their old permutation, so their CSFs
+        ! and H elements are unchanged. Runs on the master only.
+        Use mpi_f08
         Implicit None
         Integer :: nconf
 
-        Integer :: iconf, iconf_neq, jconf, njj, nj, nii, ni, nsj, nj0, nsi, ni0, nii1, ni1, i
-        Integer, Allocatable, Dimension(:) :: ind_nj
+        Integer :: iconf, iconf_neq, jconf, njj, nj, nii, ni, nsj, nj0, nsi, ni0, nii1, ni1, i, nfixed, ierr
+        Integer, Allocatable, Dimension(:) :: ind_nj, nip_save, nq_save
         Character(Len=256) :: strfmt
 
         write( *,'(/4x,a)') 'Creating list of nonequivalent  configurations...'
 
         Allocate(ni_conf(nconf), nf_conf(nconf), nc_neq(nconf), ind_nj(Ns))
+        nfixed = 0
 
         do iconf=1,nconf
           ni_conf(iconf)=nc0(iconf)+1
@@ -980,6 +989,8 @@ Contains
                     ni=nip(nii)
                     ind_nj(ni)=0
                 end do
+                nip_save = nip(ni_conf(iconf):nf_conf(iconf))
+                nq_save  = nq(ni_conf(iconf):nf_conf(iconf))
                 nsj=nf_conf(jconf)-ni_conf(jconf)+1
                 do nj0=1,nsj
                     njj=nj0+ni_conf(jconf)-1
@@ -1007,6 +1018,36 @@ Contains
                         End If
                     End Do
                 End Do
+                If (.not. same_order(iconf, jconf)) Then
+                    ! redo from the original order: for each position of the representative, take the first
+                    ! matching shell among the member positions not fixed yet
+                    nip(ni_conf(iconf):nf_conf(iconf)) = nip_save
+                    nq(ni_conf(iconf):nf_conf(iconf))  = nq_save
+                    nsi=nf_conf(iconf)-ni_conf(iconf)+1
+                    Do nj0=1,Min(nsj,nsi)
+                        njj=nj0+ni_conf(jconf)-1
+                        nj=nip(njj)
+                        Do ni0=nj0,nsi
+                            nii=ni0+ni_conf(iconf)-1
+                            ni=nip(nii)
+                            If (ll(ni) /= ll(nj) .or. jj(ni) /= jj(nj) .or. nq(nii) /= nq(njj)) Cycle
+                            If (ni0 /= nj0) Then
+                                nii1=nj0+ni_conf(iconf)-1
+                                i=nip(nii1); nip(nii1)=nip(nii); nip(nii)=i
+                                i=nq(nii1);  nq(nii1)=nq(nii);   nq(nii)=i
+                            End If
+                            Exit
+                        End Do
+                    End Do
+                    If (.not. same_order(iconf, jconf)) Then
+                        write( *,'(4x,a,i0,a,i0)') 'ERROR: nonequiv_conf cannot match the shells of configuration ', &
+                            iconf, ' to its class representative ', jconf
+                        write(11,'(4x,a,i0,a,i0)') 'ERROR: nonequiv_conf cannot match the shells of configuration ', &
+                            iconf, ' to its class representative ', jconf
+                        Call MPI_Abort(MPI_COMM_WORLD, 1, ierr)
+                    End If
+                    nfixed = nfixed + 1
+                End If
                 nc_neq(iconf)=nc_neq(jconf)
                 Cycle conf1
             end do conf2
@@ -1020,6 +1061,31 @@ Contains
         strfmt = '(4x,"Number of nonequivalent configurations:",i7,/)'
         write( *,strfmt) nconf_neq
         write(11,strfmt) nconf_neq
+        If (nfixed > 0) Then
+            strfmt = '(4x,"nonequiv_conf: shell order of ",i0," configurations rebuilt by the first-match loop",/)'
+            write( *,strfmt) nfixed
+            write(11,strfmt) nfixed
+        End If
+
+    Contains
+
+        Logical Function same_order(ic, jc)
+            ! True if configuration ic has the same number of shells as jc and the same (l, j, q) at
+            ! every position
+            Integer, Intent(In) :: ic, jc
+            Integer :: k, a, b
+            same_order = (nf_conf(ic)-ni_conf(ic) == nf_conf(jc)-ni_conf(jc))
+            If (.not. same_order) Return
+            Do k = 0, nf_conf(ic)-ni_conf(ic)
+                a = ni_conf(ic)+k
+                b = ni_conf(jc)+k
+                If (ll(nip(a)) /= ll(nip(b)) .or. jj(nip(a)) /= jj(nip(b)) .or. nq(a) /= nq(b)) Then
+                    same_order = .False.
+                    Return
+                End If
+            End Do
+        End Function same_order
+
     End Subroutine nonequiv_conf
 
     Subroutine formh_sym(nconf,ncsf,nccj,max_ndcs,mype,npes)
@@ -2153,7 +2219,10 @@ Contains
         Integer(Kind=int64) :: share
         Type(c_ptr) :: baseptr
 
-        ccj_shared = GetEnvLogical('CONF_CCJ_SHARED', .true.)
+        ! read on the master and broadcast: every rank must take the same branch, because the shared branch
+        ! is collective (a rank on another node may not inherit the variable from mpirun)
+        If (mype == 0) ccj_shared = GetEnvLogical('CONF_CCJ_SHARED', .true.)
+        Call MPI_Bcast(ccj_shared, 1, MPI_LOGICAL, 0, MPI_COMM_WORLD, ierr)
         If (ccj_shared) Then
             Call MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, mype, MPI_INFO_NULL, ccj_node_comm, ierr)
             Call MPI_Comm_rank(ccj_node_comm, node_rank, ierr)
