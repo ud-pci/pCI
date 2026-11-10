@@ -11,6 +11,7 @@ Module csf
     Private
 
     Public :: jbasis_init, jbasis, nonequiv_conf, formh_sym, unsym, restore_det_order, idif, ccj_free, ccj_bytes_rank
+    Public :: csf_leading
 
     ! Shell order of CONF.INP (nip, nq), saved by nonequiv_conf before it permutes the members of each
     ! class; restore_det_order puts it back after unsym
@@ -24,6 +25,18 @@ Module csf
     Type(MPI_Win)                 :: ccj_win
     Type(MPI_Comm)                :: ccj_node_comm
     Integer(Kind=int64)           :: ccj_bytes_rank = 0_int64
+
+    ! kCSF=3: coupling labels of the CSFs of every class, kept on the master (collect_labels) for the
+    ! table of leading CSFs (csf_leading). lab is the array returned by couple_csf; rep is the class
+    ! representative; pos(k) is the position of subshell k of the coupling order in the shell list of a
+    ! configuration (the same for all members, whose shells nonequiv_conf has aligned). csf_ntop is the
+    ! number of CSFs printed per level (CONF_CSF_NTOP, default 5; 0 switches the table off).
+    Type :: t_class_lab
+        Integer :: rep = 0
+        Integer, Allocatable :: pos(:), lab(:,:)
+    End Type
+    Type(t_class_lab), Allocatable :: class_lab(:)
+    Integer                        :: csf_ntop = 0
 
     ! Spectator prescreen of compute_zzc_block (spectator_prepare): Zobrist keys of the one-electron states,
     ! shell capacities, shell occupations of the two configurations, the sorted key table of the column
@@ -47,6 +60,7 @@ Contains
         Integer :: nconf, ncsf, nccj, max_ndcs
         Integer :: iconf_neq, iconf, ndi, ncsfi, ic1, i1, i2, j, nd_m, nd_m1
         Integer :: jp
+        Logical :: progress
         Integer :: an_id, nnd, num_done, sender, iconf_neq_task, iconf_neq_rcvd, ncsfi_rcvd, ndi_rcvd
         Integer :: header(2)
         Integer, Allocatable, Dimension(:) :: idet1, idet2, first_iconf_for_neq, dispatch_order, ncsf_exp
@@ -161,6 +175,8 @@ Contains
         total_work = sum(int(ndc_neq(1:nconf_neq), int64)**3)
         work_done  = 0_int64
         jp = 1
+        ! progress lines only for kCSF=1,2 (the J**2 diagonalizations); kCSF=3 takes seconds
+        progress = kCSF < 3
 
         ! Sort dispatch order by descending ndc_neq so the costliest tasks go out first
         Allocate(dispatch_order(nconf_neq))
@@ -222,14 +238,14 @@ Contains
                 Deallocate(vec)
                 Write(18,strfmt) iconf_neq, iconf, ndi, ncsfi, mype
                 work_done = work_done + int(ndi, int64)**3
-                Do While (work_done * 10 >= jp * total_work .and. jp < 10)
+                Do While (progress .and. work_done * 10 >= jp * total_work .and. jp < 10)
                     Call stopTimer(start_time, timeStr)
                     Write(*,'(2X,A,1X,I3,A)') 'J**2 calculation:', jp*10, '% done in '//trim(timeStr)
                     jp = jp + 1
                 End Do
             End Do
             Call stopTimer(start_time, timeStr)
-            Write(*,'(2X,A,1X,I3,A)') 'J**2 calculation:', 100, '% done in '//trim(timeStr)
+            If (progress) Write(*,'(2X,A,1X,I3,A)') 'J**2 calculation:', 100, '% done in '//trim(timeStr)
             Close(unit=18)
         Else
             If (mype == 0) Then
@@ -272,7 +288,7 @@ Contains
                     End If
                     Write(18,strfmt) iconf_neq_rcvd, first_iconf_for_neq(iconf_neq_rcvd), ndi_rcvd, ncsfi_rcvd, sender
                     work_done = work_done + int(ndi_rcvd, int64)**3
-                    Do While (work_done * 10 >= jp * total_work .and. jp < 10)
+                    Do While (progress .and. work_done * 10 >= jp * total_work .and. jp < 10)
                         Call stopTimer(start_time, timeStr)
                         Write(*,'(2X,A,1X,I3,A)') 'J**2 calculation:', jp*10, '% done in '//trim(timeStr)
                         jp = jp + 1
@@ -286,7 +302,7 @@ Contains
                     End If
                 End Do
                 Call stopTimer(start_time, timeStr)
-                Write(*,'(2X,A,1X,I3,A)') 'J**2 calculation:', 100, '% done in '//trim(timeStr)
+                If (progress) Write(*,'(2X,A,1X,I3,A)') 'J**2 calculation:', 100, '% done in '//trim(timeStr)
                 Close(unit=18)
             Else
                 Do
@@ -308,6 +324,9 @@ Contains
         End If
 
         Deallocate(dispatch_order)
+
+        ! kCSF=3: coupling labels of the CSFs, for the table of leading CSFs (csf_leading)
+        If (mype == 0 .and. kCSF == 3) Call collect_labels(first_iconf_for_neq, ncsf_exp)
 
         ! Broadcast ndcs from master to all ranks
         Call MPI_Bcast(ndcs, nconf_neq, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
@@ -562,7 +581,7 @@ Contains
         If (Allocated(de)) Deallocate(de)
     End Subroutine solve_j2
 
-    Subroutine couple_csf(n1, ndi, ncsfi, vec, info)
+    Subroutine couple_csf(n1, ndi, ncsfi, vec, info, lab, lshl)
         ! kCSF=3: the ncsfi CSFs (J=M=Jm) of the class whose determinants are Iarr(:,n1:n1+ndi-1),
         ! built without diagonalization in the full M space:
         ! 1) subshell states |alpha J_k M_k>: null space of J+ in the M_k=J_k sector of each open
@@ -571,16 +590,26 @@ Contains
         !    C(D,path) = sign(D) prod_k c_k(d_k) prod_{k>=2} <X_{k-1} mu_{k-1}; J_k M_k | X_k mu_k>,
         !    sign(D) = sign of the permutation from the order in Iarr to subshell order, ascending m.
         ! Angular momenta in units of 1/2. Subshells are ordered as they first appear in Iarr(:,n1).
-        ! info = 1: number of coupling paths differs from ncsfi; info = 2: wrong subshell null space.
+        ! The subshell states of a repeated J_k are eigenstates of the seniority v_k (quasispin pairing
+        ! operator, subshell_states); a remaining (J_k, v_k) degeneracy (j >= 9/2) is an arbitrary
+        ! orthonormal set (DSYEV).
+        ! info = 1: number of coupling paths differs from ncsfi; info = 2: wrong subshell null space;
+        ! info = 4: a pairing eigenvalue matches no seniority.
+        ! Optional output, the coupling labels of the CSFs: lshl(k) = orbital of subshell k, and for CSF ip
+        ! lab(4k-3,ip) = 2J_k, lab(4k-2,ip) = v_k, lab(4k-1,ip) = a_k, lab(4k,ip) = 2X_k. a_k numbers the
+        ! states of subshell k that have the same J_k and v_k (0 if there is only one).
+        ! With ndi = 0 only the labels are built.
         Implicit None
         Integer, Intent(In)   :: n1, ndi, ncsfi
         Real(dp), Intent(Out) :: vec(ndi,ncsfi)
         Integer, Intent(Out)  :: info
+        Integer, Allocatable, Intent(Out), Optional :: lab(:,:), lshl(:)
 
         Type :: t_subshell
             Integer :: tj, q, nsub, nst, j2max
-            Integer, Allocatable  :: smask(:), sm2(:), idx(:), stj2(:)  ! subsets of m as bit masks, their 2M,
-                                                                     ! index of a mask, 2J of each state
+            Integer, Allocatable  :: smask(:), sm2(:), idx(:), stj2(:), sv(:)  ! subsets of m as bit masks,
+                                                                     ! their 2M, index of a mask, 2J and
+                                                                     ! seniority of each state
             Real(dp), Allocatable :: c(:,:)                         ! c(s,st) = <subset s|state st, M=sm2(s)>
         End Type
         Type(t_subshell), Allocatable :: sh(:)
@@ -649,6 +678,28 @@ Contains
             info = 1
             Return
         End If
+
+        If (Present(lshl)) Then
+            Allocate(lshl(ns))
+            lshl = shl(1:ns)
+        End If
+        If (Present(lab)) Then
+            Allocate(lab(4*ns,ncsfi))
+            Do ip = 1, ncsfi
+                Do k = 1, ns
+                    i = pst(k,ip)
+                    n = sh(k)%stj2(i)
+                    p = sh(k)%sv(i)
+                    lab(4*k-3,ip) = n
+                    lab(4*k-2,ip) = p
+                    lab(4*k-1,ip) = 0
+                    If (Count(sh(k)%stj2 == n .and. sh(k)%sv == p) > 1) &
+                        lab(4*k-1,ip) = Count(sh(k)%stj2(1:i) == n .and. sh(k)%sv(1:i) == p)
+                    lab(4*k,ip)   = px(k,ip)
+                End Do
+            End Do
+        End If
+        If (ndi == 0) Return
 
         ! Clebsch-Gordan tables, one per distinct (X_{k-1}, J_k, X_k), over (mu_{k-1}, M_k)
         Allocate(ptri(2:ns,ncsfi), tri(3,Max(1,(ns-1)*ncsfi)), toff(Max(1,(ns-1)*ncsfi)+1))
@@ -746,13 +797,18 @@ Contains
         End Subroutine walk
 
         Subroutine subshell_states(b)
-            ! All states |alpha J M> of j^q (2j = b%tj, q = b%q) over the q-subsets of m = -j..j
+            ! All states |alpha J M> of j^q (2j = b%tj, q = b%q) over the q-subsets of m = -j..j.
+            ! Subsets are products of creation operators in ascending m. The highest-weight states of each J
+            ! are eigenstates of the quasispin pairing operator P = S+ S-, S+ = sum_{m>0} (-1)^(j-m)
+            ! a+_m a+_-m, which commutes with J; its eigenvalue (q-v)(2j+3-q-v)/4 gives the seniority v
+            ! (quasispin, e.g. Talmi, Simple Models of Complex Nuclei). States of one J are stored by
+            ! increasing v.
             Type(t_subshell), Intent(InOut) :: b
             External :: DSYEV
-            Integer :: np, msk, s, s2, pp, j2, m2, mc, mult, ntop, nup, st, i1, i2, lwork, ifail
-            Integer, Allocatable :: top(:), up(:)
-            Real(dp), Allocatable :: bm(:,:), a(:,:), w(:), work(:)
-            Real(dp) :: tmp(1), cnorm
+            Integer :: np, msk, s, s2, pp, j2, m2, mc, mult, ntop, nup, st, i1, i2, lwork, ifail, v, vmax
+            Integer, Allocatable :: top(:), up(:), loc(:)
+            Real(dp), Allocatable :: bm(:,:), a(:,:), w(:), work(:), pa(:,:), pm(:,:), wp(:)
+            Real(dp) :: tmp(1), cnorm, pv
 
             np = b%tj + 1
             Allocate(b%idx(0:2**np-1))
@@ -778,8 +834,9 @@ Contains
             Do j2 = b%j2max, Mod(b%j2max,2), -2
                 b%nst = b%nst + Count(b%sm2 == j2) - Count(b%sm2 == j2+2)
             End Do
-            Allocate(b%stj2(b%nst), b%c(b%nsub,b%nst))
+            Allocate(b%stj2(b%nst), b%sv(b%nst), b%c(b%nsub,b%nst), loc(b%nsub))
             b%c = 0.d0
+            vmax = Min(b%q, b%tj+1-b%q)
 
             st = 0
             Do j2 = b%j2max, Mod(b%j2max,2), -2
@@ -822,9 +879,37 @@ Contains
                     End If
                     If (info /= 0) Return
                 End If
+                ! seniority: P in the null space a(:,1:mult); for mult > 1 its eigenvectors
+                loc(top) = [(i1, i1=1,ntop)]
+                Allocate(pa(ntop,mult), pm(mult,mult), wp(mult))
+                Do i1 = 1, mult
+                    Call apply_pairing(b, top, loc, a(:,i1), pa(:,i1))
+                End Do
+                pm = Matmul(Transpose(a(:,1:mult)), pa)
+                If (mult == 1) Then
+                    wp(1) = pm(1,1)
+                Else
+                    Call DSYEV('V','U',mult,pm,mult,wp,tmp,-1,ifail)
+                    lwork = Nint(tmp(1))
+                    Allocate(work(lwork))
+                    Call DSYEV('V','U',mult,pm,mult,wp,work,lwork,ifail)
+                    Deallocate(work)
+                    If (ifail /= 0) info = 4
+                    ! decreasing P = increasing v
+                    a(:,1:mult) = Matmul(a(:,1:mult), pm(:,mult:1:-1))
+                    wp = wp(mult:1:-1)
+                End If
+                Deallocate(pa, pm)
                 Do i1 = 1, mult
                     st = st + 1
                     b%stj2(st) = j2
+                    b%sv(st) = -1
+                    Do v = Mod(b%q,2), vmax, 2
+                        pv = 0.25d0*(b%q-v)*(b%tj+3-b%q-v)
+                        If (Abs(wp(i1)-pv) < 1.d-6) b%sv(st) = v
+                    End Do
+                    If (b%sv(st) < 0) info = 4
+                    If (info /= 0) Return
                     b%c(top,st) = a(:,i1)
                     ! lowering: |J M-1> = J-|J M> / sqrt(J(J+1)-M(M-1))
                     Do mc = j2, -j2+2, -2
@@ -843,9 +928,38 @@ Contains
                         End Do
                     End Do
                 End Do
-                Deallocate(a, w)
+                Deallocate(a, w, wp)
             End Do
         End Subroutine subshell_states
+
+        Subroutine apply_pairing(b, top, loc, x, y)
+            ! y = P x on the subsets top(:) of subshell b (one M sector; P conserves M); loc inverts top.
+            ! Fermion signs: a+_p and a_p act on a product in ascending m with sign
+            ! (-1)**(number of occupied positions below p).
+            Type(t_subshell), Intent(In) :: b
+            Integer, Intent(In)   :: top(:), loc(:)
+            Real(dp), Intent(In)  :: x(:)
+            Real(dp), Intent(Out) :: y(:)
+            Integer :: ia, ib, p1, p2, l1, l2, m0, m1, sg
+            y = 0.d0
+            Do ia = 1, Size(x)
+                If (x(ia) == 0.d0) Cycle
+                m0 = b%smask(top(ia))
+                Do p1 = (b%tj+1)/2, b%tj                ! S-: a_-m a_m, m > 0
+                    l1 = b%tj - p1
+                    If (.not. (Btest(m0,p1) .and. Btest(m0,l1))) Cycle
+                    sg = 1 - 2*Mod(b%tj-p1 + Popcnt(Ibits(m0,0,p1)) + Popcnt(Ibits(m0,0,l1)), 2)
+                    m1 = Ibclr(Ibclr(m0,p1),l1)
+                    Do p2 = (b%tj+1)/2, b%tj            ! S+: a+_m a+_-m, m > 0
+                        l2 = b%tj - p2
+                        If (Btest(m1,p2) .or. Btest(m1,l2)) Cycle
+                        ib = loc(b%idx(Ibset(Ibset(m1,l2),p2)))
+                        y(ib) = y(ib) + sg * (1 - 2*Mod(b%tj-p2 + Popcnt(Ibits(m1,0,l2)) + &
+                                Popcnt(Ibits(Ibset(m1,l2),0,p2)), 2)) * x(ia)
+                    End Do
+                End Do
+            End Do
+        End Subroutine apply_pairing
 
     End Subroutine couple_csf
 
@@ -896,6 +1010,205 @@ Contains
         If (Abs(m2) <= mmax) count_dets = Int(tot(m2))
         Deallocate(tot, new)
     End Function count_dets
+
+    Subroutine collect_labels(first_iconf, ncsf_cls)
+        ! kCSF=3, master only: coupling labels of the CSFs of every class (couple_csf with ndi = 0, which
+        ! repeats the walk over the coupling paths without building coefficients) and the position of each
+        ! coupled subshell in the shell list of the class representative. Needs Iarr.
+        Use mpi_f08
+        Use env_var, Only : GetEnvInteger
+        Implicit None
+        Integer, Intent(In) :: first_iconf(:), ncsf_cls(:)
+
+        Integer :: iconf_neq, iconf, k, info, ierr
+        Integer, Allocatable :: lshl(:)
+        Real(dp) :: vdum(1)
+
+        csf_ntop = GetEnvInteger('CONF_CSF_NTOP', 5)
+        If (csf_ntop <= 0) Return
+        If (Allocated(class_lab)) Deallocate(class_lab)
+        Allocate(class_lab(nconf_neq))
+        Do iconf_neq = 1, nconf_neq
+            If (ncsf_cls(iconf_neq) == 0) Cycle
+            iconf = first_iconf(iconf_neq)
+            class_lab(iconf_neq)%rep = iconf
+            Call couple_csf(mdc(iconf)+1, 0, ncsf_cls(iconf_neq), vdum, info, class_lab(iconf_neq)%lab, lshl)
+            If (info == 0) Then
+                Allocate(class_lab(iconf_neq)%pos(Size(lshl)))
+                Do k = 1, Size(lshl)
+                    class_lab(iconf_neq)%pos(k) = Findloc(nip(ni_conf(iconf):nf_conf(iconf)), lshl(k), 1)
+                End Do
+                If (Any(class_lab(iconf_neq)%pos == 0)) info = 3
+            End If
+            If (info /= 0) Then
+                Write(*,'(4X,A,I0,A,I0)') 'ERROR: collect_labels failed for Iconf=', iconf, ', info=', info
+                Call MPI_ABORT(MPI_COMM_WORLD, 1, ierr)
+            End If
+        End Do
+
+    End Subroutine collect_labels
+
+    Subroutine csf_designation(iconf, ic, str)
+        ! Coupling designation of CSF ic of configuration iconf (kCSF=3), subshells in coupling order:
+        ! "4f5/2^2(2) 4f7/2^4(4,v2)[2] 6s1/2^2" = n l j^q (J_k) [X_k]. J_k is the subshell angular
+        ! momentum, followed by ",v" and the seniority when the subshell has several states with this J_k,
+        ! and by a, b, ... when it has several states with this J_k and v_k (j >= 9/2); X_k is the angular
+        ! momentum of subshells 1..k, printed from the second open subshell on. Closed subshells have no
+        ! labels. A subshell has several states of J_k exactly when the class has two CSFs that differ in
+        ! the (v_k, a_k) of subshell k at equal J_k (the coupling walk treats all states of a J_k alike).
+        ! The shell names are those of configuration iconf in the order aligned by nonequiv_conf, so this
+        ! must be called before restore_det_order.
+        Implicit None
+        Integer, Intent(In) :: iconf, ic
+        Character(Len=*), Intent(Out) :: str
+
+        Integer :: iconf_neq, k, nii, nir, ni, nr, q, nopen, a, j2k
+        Logical :: rep_j
+        Character(Len=48) :: s1
+        Character(Len=12) :: s2
+
+        str = ''
+        iconf_neq = nc_neq(iconf)
+        nopen = 0
+        Do k = 1, Size(class_lab(iconf_neq)%pos)
+            nii = ni_conf(iconf) + class_lab(iconf_neq)%pos(k) - 1
+            nir = ni_conf(class_lab(iconf_neq)%rep) + class_lab(iconf_neq)%pos(k) - 1
+            ni = nip(nii)
+            nr = nip(nir)
+            q  = nq(nii)
+            If (jj(ni) /= jj(nr) .or. q /= nq(nir)) Then
+                str = '(shells not aligned with the class representative)'
+                Return
+            End If
+            Write(s1,'(I0,A1,I0,"/2")') Nn(ni), OrbLabels(Ll(ni)+1), jj(ni)
+            If (q > 1) Then
+                Write(s2,'("^",I0)') q
+                s1 = Trim(s1)//s2
+            End If
+            If (q < jj(ni)+1) Then
+                nopen = nopen + 1
+                Associate (lb => class_lab(iconf_neq)%lab)
+                    j2k = lb(4*k-3,ic)
+                    a = lb(4*k-1,ic)
+                    rep_j = Any(lb(4*k-3,:) == j2k .and. (lb(4*k-2,:) /= lb(4*k-2,ic) .or. lb(4*k-1,:) /= a))
+                    s1 = Trim(s1)//'('//Trim(jstr(j2k))
+                    If (rep_j) Then
+                        Write(s2,'(",v",I0)') lb(4*k-2,ic)
+                        s1 = Trim(s1)//s2
+                    End If
+                End Associate
+                If (a > 26) Then
+                    Write(s2,'("#",I0)') a
+                    s1 = Trim(s1)//s2
+                Else If (a > 0) Then
+                    s1 = Trim(s1)//Achar(96+a)
+                End If
+                s1 = Trim(s1)//')'
+                If (nopen > 1) s1 = Trim(s1)//'['//Trim(jstr(class_lab(iconf_neq)%lab(4*k,ic)))//']'
+            End If
+            str = Trim(str)//' '//s1
+        End Do
+        str = AdjustL(str)
+
+    Contains
+
+        Function jstr(j2)
+            ! angular momentum j2/2 as "3" or "5/2"
+            Integer, Intent(In) :: j2
+            Character(Len=12) :: jstr
+            If (Mod(j2,2) == 0) Then
+                Write(jstr,'(I0)') j2/2
+            Else
+                Write(jstr,'(I0,"/2")') j2
+            End If
+        End Function jstr
+
+    End Subroutine csf_designation
+
+    Subroutine csf_leading(ncsf, nconf)
+        ! kCSF=3, master only: writes the csf_ntop CSFs of largest weight of every level with their
+        ! coupling designation (csf_designation) to CSF.RES; stdout gets one line, CONF.RES nothing.
+        ! The CSF vectors are read from CONF.WFS, as in unsym. Must be called before restore_det_order.
+        Implicit None
+        Integer, Intent(In) :: ncsf, nconf
+
+        Integer :: j, jmax, idum, i, k, m, ntop, iconf, ilo, ihi, ios, iu, nlev
+        Integer, Allocatable :: itop(:)
+        Real(type_real) :: ek, xj
+        Real(type_real), Allocatable :: ccs(:)
+        Character(Len=512) :: str
+        Character(Len=256) :: strfmt
+
+        If (csf_ntop <= 0 .or. .not. Allocated(class_lab)) Return
+        ntop = Min(csf_ntop, ncsf)
+        Open(unit=17,file='CONF.WFS',status='OLD',form='UNFORMATTED',iostat=ios)
+        If (ios /= 0) Return
+        Open(newunit=iu,file='CSF.RES',status='REPLACE',action='WRITE',iostat=ios)
+        If (ios /= 0) Then
+            Write(*,'(4X,A)') 'WARNING: cannot open CSF.RES; leading CSFs not written'
+            Close(unit=17)
+            Return
+        End If
+        Allocate(ccs(ncsf), itop(ntop))
+
+        Write(iu,'(1X,A,I0,A,I0,A,F5.1)') 'kCSF=3 CSF basis: Nc = ', nconf, ', Ncsf = ', ncsf, ', J = ', 0.5d0*mj
+        Write(iu,'(/1X,A,I0,A)') 'Leading CSFs of the levels (up to ', ntop, ' per level; set by CONF_CSF_NTOP)'
+        Write(iu,'(1X,A)') 'CSF: subshells in coupling order, n l j^q (J_k) [X_k]; J_k = subshell J, with ",v" and'
+        Write(iu,'(1X,A)') 'the seniority if the subshell has several states of this J, and a, b, ... if several'
+        Write(iu,'(1X,A)') 'of this J and v; X_k = J of subshells 1..k, from the second open subshell on;'
+        Write(iu,'(1X,A)') 'closed subshells carry no labels'
+        Write(iu,'(1X,80("="))')
+        Write(iu,'(1X,A3,A7,A10,A6,A11,A11,3X,A)') 'N', 'J', 'conf', 'csf', 'coef', 'weight', 'CSF'
+        Write(iu,'(1X,80("-"))')
+        strfmt = '(1X,I3,F7.1,I10,I6,F11.6,F11.6,3X,A)'
+        jmax = Min(Nlv, ncsf)
+        nlev = 0
+        Do j = 1, jmax
+            Read(17,iostat=ios) ek, xj, idum, (ccs(i),i=1,ncsf)
+            If (ios /= 0) Exit
+            nlev = j
+            ! the ntop coefficients of largest magnitude, in decreasing order
+            m = 0
+            Do k = 1, ncsf
+                If (m == ntop) Then
+                    If (Abs(ccs(k)) <= Abs(ccs(itop(m)))) Cycle
+                Else
+                    m = m + 1
+                End If
+                i = m
+                Do While (i > 1)
+                    If (Abs(ccs(itop(i-1))) >= Abs(ccs(k))) Exit
+                    itop(i) = itop(i-1)
+                    i = i - 1
+                End Do
+                itop(i) = k
+            End Do
+            Do i = 1, m
+                k = itop(i)
+                ! configuration of CSF k: the last one with mdcs < k
+                ilo = 1
+                ihi = nconf
+                Do While (ilo < ihi)
+                    iconf = (ilo+ihi+1)/2
+                    If (mdcs(iconf) < k) Then
+                        ilo = iconf
+                    Else
+                        ihi = iconf - 1
+                    End If
+                End Do
+                iconf = ilo
+                Call csf_designation(iconf, k-mdcs(iconf), str)
+                Write(iu,strfmt) j, xj, iconf, k-mdcs(iconf), ccs(k), ccs(k)**2, Trim(str)
+            End Do
+            If (j < jmax) Write(iu,'(1X,80("-"))')
+        End Do
+        Write(iu,'(1X,80("="))')
+        Close(unit=iu)
+        Close(unit=17)
+        Write(*,'(4X,A,I0,A)') 'kCSF=3: leading CSFs of ', nlev, ' levels written to CSF.RES'
+        Deallocate(ccs, itop, class_lab)
+
+    End Subroutine csf_leading
 
     Subroutine build_j2(n1, n2, ndi, idet1, idet2, zz)
         Implicit None
