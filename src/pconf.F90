@@ -2860,9 +2860,16 @@ Contains
         Integer :: i, n, ierr, mype, mpierr
         Real(type_real), Allocatable :: col(:)
 
+        ! kCSF>0: the vectors are in the CSF basis and go to CONF.WFS, as in FormB/WriteXIJ (davidson.f90);
+        ! unsym and, for kCSF=3, csf_leading/csf_composition read them from there, and CONF.XIJ is written
+        ! in the determinant basis after unsym. (Before, they went to CONF.XIJ here, so the stages after
+        ! Davidson used the last periodic FormB save in CONF.WFS.)
         If (mype == 0) Then
-            ! open(unit=17,file='CONF.XIJ',status='OLD',form='UNFORMATTED')
-            Open(unit=17,file='CONF.XIJ',status='UNKNOWN',form='UNFORMATTED')
+            If (kCSF == 0) Then
+                Open(unit=17,file='CONF.XIJ',status='UNKNOWN',form='UNFORMATTED')
+            Else
+                Open(unit=17,file='CONF.WFS',status='UNKNOWN',form='UNFORMATTED')
+            End If
         End If
 
         ! Allgatherv assembles each ArrB column on all ranks.
@@ -2883,7 +2890,11 @@ Contains
         Deallocate(col)
 
         If (mype==0) Then
-            Print*, 'Final CONF.XIJ has been written'
+            If (kCSF == 0) Then
+                Print*, 'Final CONF.XIJ has been written'
+            Else
+                Print*, 'Final CONF.WFS has been written'
+            End If
             close(unit=17)
         End If
 
