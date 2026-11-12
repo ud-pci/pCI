@@ -55,7 +55,7 @@ Program pconf
     Use conf_variables
     Use mpi_f08
     Use csf, Only : jbasis_init, jbasis, nonequiv_conf, formh_sym, unsym, restore_det_order, ccj_free, ccj_bytes_rank, &
-                    csf_leading
+                    csf_leading, csf_composition
     use determinants, only : Wdet, calcNd0, Dinit, Det_Number, Det_List, Jterm, Rdet, bits_per_int, &
                             Barr, FormBarr, convert_int_rep_to_bit_rep, num_ints_bit_rep
     Use integrals, only : Rint, BuildGauntLUT, BuildHintLUT, BuildHintSLUT, BuildGintHash, BuildGintSHash, BuildISLUT
@@ -275,9 +275,13 @@ Program pconf
             Deallocate(ArrB)
             Allocate(ArrB(Nd, Nlv))
         End If
+        ! kCSF=3: leading CSFs of the levels with their coupling labels (master), and their LS/J1j
+        ! composition (collective: blocks shared among the ranks), before the shell order is restored
+        If (kCSF == 3) Then
+            If (mype == 0) Call csf_leading(ncsf, Nc)
+            Call csf_composition(ncsf, Nc, mype, npes)
+        End If
         If (mype == 0) Then
-            ! kCSF=3: leading CSFs of the levels with their coupling labels (before the shell order is restored)
-            If (kCSF == 3) Call csf_leading(ncsf, Nc)
             Call unsym(ncsf,Nc,nccj)
             ! back to the determinant order of CONF.INP, which pdtm rebuilds (ArrB rows are permuted)
             Call restore_det_order

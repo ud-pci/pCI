@@ -11,7 +11,7 @@ Module csf
     Private
 
     Public :: jbasis_init, jbasis, nonequiv_conf, formh_sym, unsym, restore_det_order, idif, ccj_free, ccj_bytes_rank
-    Public :: csf_leading
+    Public :: csf_leading, csf_composition
 
     ! Shell order of CONF.INP (nip, nq), saved by nonequiv_conf before it permutes the members of each
     ! class; restore_det_order puts it back after unsym
@@ -1129,6 +1129,7 @@ Contains
         ! kCSF=3, master only: writes the csf_ntop CSFs of largest weight of every level with their
         ! coupling designation (csf_designation) to CSF.RES; stdout gets one line, CONF.RES nothing.
         ! The CSF vectors are read from CONF.WFS, as in unsym. Must be called before restore_det_order.
+        ! class_lab is freed by csf_composition (called next).
         Implicit None
         Integer, Intent(In) :: ncsf, nconf
 
@@ -1138,6 +1139,7 @@ Contains
         Real(type_real), Allocatable :: ccs(:)
         Character(Len=512) :: str
         Character(Len=256) :: strfmt
+        Character(Len=64) :: pre
 
         If (csf_ntop <= 0 .or. .not. Allocated(class_lab)) Return
         ntop = Min(csf_ntop, ncsf)
@@ -1152,15 +1154,17 @@ Contains
         Allocate(ccs(ncsf), itop(ntop))
 
         Write(iu,'(1X,A,I0,A,I0,A,F5.1)') 'kCSF=3 CSF basis: Nc = ', nconf, ', Ncsf = ', ncsf, ', J = ', 0.5d0*mj
-        Write(iu,'(/1X,A,I0,A)') 'Leading CSFs of the levels (up to ', ntop, ' per level; set by CONF_CSF_NTOP)'
-        Write(iu,'(1X,A)') 'CSF: subshells in coupling order, n l j^q (J_k) [X_k]; J_k = subshell J, with ",v" and'
-        Write(iu,'(1X,A)') 'the seniority if the subshell has several states of this J, and a, b, ... if several'
-        Write(iu,'(1X,A)') 'of this J and v; X_k = J of subshells 1..k, from the second open subshell on;'
-        Write(iu,'(1X,A)') 'closed subshells carry no labels'
-        Write(iu,'(1X,80("="))')
-        Write(iu,'(1X,A3,A7,A10,A6,A11,A11,3X,A)') 'N', 'J', 'conf', 'csf', 'coef', 'weight', 'CSF'
-        Write(iu,'(1X,80("-"))')
-        strfmt = '(1X,I3,F7.1,I10,I6,F11.6,F11.6,3X,A)'
+        Write(iu,'(/1X,A,I0,A)') 'Leading CSFs of the levels (up to ', ntop, ' per level; CONF_CSF_NTOP)'
+        Write(iu,'(1X,A)') 'CSF = a jj-coupled basis state of kCSF=3: subshells n l j^q in coupling'
+        Write(iu,'(1X,A)') '  order; (J_k) = J of subshell k, with ",v" = seniority if the subshell'
+        Write(iu,'(1X,A)') '  has several states of this J, and a, b, ... if several of this J and v;'
+        Write(iu,'(1X,A)') '  [X_k] = J of subshells 1..k, from the second open subshell on;'
+        Write(iu,'(1X,A)') '  closed subshells carry no labels. conf = configuration number in'
+        Write(iu,'(1X,A)') '  CONF.INP, csf = CSF number within it.'
+        Write(iu,'(1X,79("="))')
+        Write(iu,'(1X,A3,A5,A8,A5,A10,A9,2X,A)') 'N', 'J', 'conf', 'csf', 'coef', 'weight', 'CSF'
+        Write(iu,'(1X,79("-"))')
+        strfmt = '(1X,I3,F5.1,I8,I5,F10.6,F9.6,2X)'
         jmax = Min(Nlv, ncsf)
         nlev = 0
         Do j = 1, jmax
@@ -1198,17 +1202,1724 @@ Contains
                 End Do
                 iconf = ilo
                 Call csf_designation(iconf, k-mdcs(iconf), str)
-                Write(iu,strfmt) j, xj, iconf, k-mdcs(iconf), ccs(k), ccs(k)**2, Trim(str)
+                Write(pre,strfmt) j, xj, iconf, k-mdcs(iconf), ccs(k), ccs(k)**2
+                Call write_wrapped(iu, pre(1:43), Trim(str))
             End Do
-            If (j < jmax) Write(iu,'(1X,80("-"))')
+            If (j < jmax) Write(iu,'(1X,79("-"))')
         End Do
-        Write(iu,'(1X,80("="))')
+        Write(iu,'(1X,79("="))')
         Close(unit=iu)
         Close(unit=17)
         Write(*,'(4X,A,I0,A)') 'kCSF=3: leading CSFs of ', nlev, ' levels written to CSF.RES'
-        Deallocate(ccs, itop, class_lab)
+        Deallocate(ccs, itop)
 
     End Subroutine csf_leading
+
+    Subroutine write_wrapped(iu, pre, text)
+        ! writes pre//text; if that is longer than 80 characters, text is broken at blanks and the
+        ! continuation lines are indented by Len(pre) (a word longer than the room is not broken)
+        Implicit None
+        Integer, Intent(In) :: iu
+        Character(Len=*), Intent(In) :: pre, text
+        Integer, Parameter :: wmax = 80
+        Integer :: room, p, n, cut
+        Character(Len=Len(pre)) :: blank
+        Logical :: first
+        blank = ''
+        room = Max(wmax - Len(pre), 20)
+        p = 1
+        n = Len_Trim(text)
+        first = .True.
+        Do
+            If (n - p + 1 <= room) Then
+                cut = n
+            Else
+                cut = Index(text(p:p+room), ' ', Back=.True.)
+                If (cut <= 1) Then
+                    cut = Index(text(p:n), ' ')
+                    If (cut == 0) Then
+                        cut = n
+                    Else
+                        cut = p + cut - 2
+                    End If
+                Else
+                    cut = p + cut - 2
+                End If
+            End If
+            If (first) Then
+                Write(iu,'(2A)') pre, text(p:cut)
+            Else
+                Write(iu,'(2A)') blank, text(p:cut)
+            End If
+            first = .False.
+            p = cut + 1
+            Do While (p <= n)
+                If (text(p:p) /= ' ') Exit
+                p = p + 1
+            End Do
+            If (p > n) Exit
+        End Do
+    End Subroutine write_wrapped
+
+    Subroutine csf_composition(ncsf, nconf, mype, npes)
+        ! kCSF=3, master only, after csf_leading and before unsym/restore_det_order (it needs ccj and the
+        ! determinant order of jbasis). Appends to CSF.RES the composition of every level in two coupling
+        ! schemes (the jj scheme is the CSF basis itself, csf_leading). Per nonrelativistic configuration
+        ! (block), with c = the open n l shell of lowest orbital index:
+        !  LS : joint eigenspaces of L^2, S^2, L_c^2, S_c^2: "4f6(7F) 6s 5d  9D";
+        !  J1j: at fixed occupations of the other relativistic subshells o_1, o_2, ... (orbital order), joint
+        !       eigenspaces of L_c^2, S_c^2, J_c^2, J_{o_k}^2 and J^2(c + o_1 + ... + o_k):
+        !       "4f6(7F1) 6s1/2(1/2)[3/2] 5d3/2(3/2)[0]".
+        ! Both are defined by operators only, so they do not depend on the coupling order of the CSFs.
+        ! The operators are built in the CSF basis of the block from one-electron operators (build_fast):
+        ! O^2 = 2 O_{+1}^+ O_{+1} + O_z^2 + O_z (spherical O_{+1}; O = L, S, J restricted to a set of
+        ! orbitals), so C^T O^2 C = 2 X^T X + Z^T Z + C^T Z with X = O_{+1} C on the determinants with
+        ! 2M = Jm+2 and Z = O_z C. The one-electron elements are those of lsj (pconf plus_l, p0_l, plus_s,
+        ! p0_s, copied in lsc_one; j = l + s), with the same radial approximation
+        ! <P_{n l j=l-1/2}|P_{n l j=l+1/2}> = 1. CONF_CSF_COMP=3 builds L^2, S^2, L_c^2, S_c^2 instead from
+        ! all determinant pairs with the two-electron formulas of lsj_det (lsc_term; slow, for checks).
+        ! The operators are diagonalized one after the other in the eigenspaces of the previous ones;
+        ! weights are summed over what remains degenerate (repeated terms with the same labels).
+        ! L_c, S_c and the J-type operators conserve the occupations of o_1, o_2, ..., so they are built
+        ! and stored per group of equal occupations; only L^2 and S^2 are full block matrices. Order:
+        ! L_c^2, S_c^2 per group; LS = L^2, S^2 projected on each (L_c, S_c) eigenspace; J1j = the
+        ! J-type operators per group, after L_c^2, S_c^2.
+        ! Eigenvalues must be (2L)(2L+2) etc.: the largest deviation is printed, and so is the largest
+        ! one-electron element of a group operator on a move between different groups (must vanish).
+        ! CONF_CSF_COMP=0 switches it off; 2 (and 3) also list the dimension of every LS eigenspace and
+        ! the time per block on stdout ("CSF_COMP LS block nCSF 2L 2S 2Lc 2Sc dim term").
+        ! Terms per level: CONF_CSF_NTOP (default 5). Frees class_lab.
+        ! Collective: the blocks are shared among the ranks (largest estimated cost first, to the least
+        ! loaded rank); the master gathers the results and writes CSF.RES. The workers need ccj_module,
+        ! so with CONF_CCJ_SHARED=0 (private copies, freed on the workers after FormH) the master does
+        ! all blocks alone.
+        Use env_var, Only : GetEnvInteger
+        Use mpi_f08
+        Implicit None
+        Integer, Intent(In) :: ncsf, nconf, mype, npes
+
+        External :: DSYEV, DGEMM, DSYRK
+        Integer, Parameter :: nch = 256, lstr = 200
+        Integer :: icomp_on, nlev, j, i, k, ios, iu, idum, ntop, ib, nblk, nbk, a, b, ic, jc, ia
+        Integer :: iconf, jconf, ndi, ndj, nci, ncj, n, n0, n1e, ncfg, op, mxsh, nsh, nmax_blk
+        Integer :: nc_core, l_core, q_core, g, ihead, nop, no, ngrp
+        Integer, Allocatable :: sgn_n(:,:), sgn_q(:,:), nsg(:), ord(:), blk_first(:), blk_cfg(:), cfg_off(:)
+        Integer, Allocatable :: csf_cfg(:), csf_ic(:), obo(:), otype(:), gcf(:), gs(:), gn(:), gfc(:), goff(:)
+        Integer(Kind=int64), Allocatable :: hsh(:)
+        Integer, Allocatable :: idet1(:), idet2(:)
+        Real(dp), Allocatable :: cc(:,:), opf(:,:,:), opg(:,:), cb(:,:), y(:,:,:), aij(:,:,:), w1(:), wc(:), wst(:,:)
+        Real(dp), Allocatable :: pll(:,:), p0l(:,:), pls(:,:), p0s(:,:), wtop(:,:,:), wsum(:), wsum2(:), xl(:), xs(:), jjp(:)
+        Real(type_real), Allocatable :: ccs(:)
+        Real(type_real) :: ek, xj
+        Real(dp) :: t(4), devmax, leakmax, tstart, tend, tb0, tb1, tb2, tmv, tmm, tx0, tx1
+        Logical :: same
+        Character(Len=lstr), Allocatable :: stop_(:,:,:)
+        Character(Len=lstr) :: str
+        Type :: t_dl
+            Integer, Allocatable :: d(:,:)
+        End Type
+        Type(t_dl), Allocatable :: dl(:)
+        Type :: t_gv
+            ! eigenvectors of one group (columns over its CSFs), split into clusters st(k)..st(k)+ln(k)-1
+            ! with labels lb(:,k)
+            Real(dp), Allocatable :: v(:,:)
+            Integer, Allocatable :: st(:), ln(:), lb(:,:)
+            Integer :: ns = 0
+        End Type
+        Type(t_gv), Allocatable :: gv(:)
+        Logical :: par
+        Integer :: ierr, ir
+        Integer, Allocatable :: own(:)
+        Real(dp), Allocatable :: red(:), red2(:), wall(:)
+        Character(Len=lstr), Allocatable :: sall(:,:,:,:)
+        Character(Len=5), Parameter :: sname(3) = ['LS   ', 'J1j  ', 'J1j/c']
+
+        If (Allocated(class_lab)) Deallocate(class_lab)
+        par = npes > 1
+        If (mype == 0) Then
+            icomp_on = GetEnvInteger('CONF_CSF_COMP', 1)
+            ntop = GetEnvInteger('CONF_CSF_NTOP', 5)
+            If (ntop <= 0) ntop = 5
+        End If
+        If (par) Then
+            Call MPI_Bcast(icomp_on, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
+            Call MPI_Bcast(ntop, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
+        End If
+        If (icomp_on <= 0) Return
+        ! the workers can take part only if they still have ccj_module (shared window)
+        If (par) par = ccj_shared
+        If (.not. par .and. mype /= 0) Return
+        Call Cpu_time(tstart)
+
+        ! level vectors in the CSF basis
+        nlev = 0
+        If (mype == 0) Then
+            Open(unit=17,file='CONF.WFS',status='OLD',form='UNFORMATTED',iostat=ios)
+            If (ios == 0) Then
+                nlev = Min(Nlv, ncsf)
+                Allocate(ccs(ncsf), cc(ncsf,nlev), jjp(nlev))
+                Do j = 1, nlev
+                    Read(17,iostat=ios) ek, xj, idum, (ccs(i),i=1,ncsf)
+                    If (ios /= 0) Then
+                        nlev = j - 1
+                        Exit
+                    End If
+                    cc(:,j) = ccs
+                    jjp(j) = Maxval(cc(:,j)**2)
+                End Do
+                Close(unit=17)
+                Deallocate(ccs)
+            End If
+        End If
+        If (par) Call MPI_Bcast(nlev, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
+        If (nlev == 0) Then
+            If (Allocated(cc)) Deallocate(cc, jjp)
+            Return
+        End If
+        If (par) Then
+            If (mype /= 0) Allocate(cc(ncsf,nlev), jjp(nlev))
+            Call MPI_Bcast(cc, ncsf*nlev, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
+            ! determinant generation (Ndet) on the workers: arrays that only the master has by now
+            If (mype /= 0) Then
+                If (Allocated(Nc0)) Then
+                    If (Size(Nc0) /= Nc) Deallocate(Nc0)
+                End If
+                If (Allocated(Nvc)) Then
+                    If (Size(Nvc) /= Nc) Deallocate(Nvc)
+                End If
+                If (Allocated(Nq0)) Then
+                    If (Size(Nq0) /= Nsp) Deallocate(Nq0)
+                End If
+                If (.not. Allocated(Nc0)) Allocate(Nc0(Nc))
+                If (.not. Allocated(Nvc)) Allocate(Nvc(Nc))
+                If (.not. Allocated(Nq0)) Allocate(Nq0(Nsp))
+            End If
+            Call MPI_Bcast(Nc0, Nc, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
+            Call MPI_Bcast(Nvc, Nc, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
+            Call MPI_Bcast(Nq0, Nsp, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
+            Call MPI_Bcast(Nf0, Ns, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
+        End If
+
+        ! one-electron matrix elements of l+, l0, s+, s0 between the one-electron states (as in lsj)
+        Allocate(pll(Nst,Nst), p0l(Nst,Nst), pls(Nst,Nst), p0s(Nst,Nst), w1(Nst), wc(Nst))
+        Do i = 1, Nst
+            Do k = 1, Nst
+                pll(i,k) = lsc_one(1, i, k)
+                p0l(i,k) = lsc_one(2, i, k)
+                pls(i,k) = lsc_one(3, i, k)
+                p0s(i,k) = lsc_one(4, i, k)
+            End Do
+        End Do
+        w1 = 1.d0
+
+        ! nonrelativistic signature of every configuration with CSFs: (n, l, occupation) per n l shell,
+        ! in the order of first appearance in the shell list
+        mxsh = Maxval(nf_conf(1:nconf) - ni_conf(1:nconf) + 1)
+        Allocate(sgn_n(2*mxsh,nconf), sgn_q(mxsh,nconf), nsg(nconf), hsh(nconf), ord(nconf))
+        ncfg = 0
+        ! (all configurations, also those without CSFs at this J: one-electron moves reach their determinants)
+        Do iconf = 1, nconf
+            nsh = 0
+            Do i = ni_conf(iconf), nf_conf(iconf)
+                k = nip(i)
+                ia = 0
+                Do b = 1, nsh
+                    If (sgn_n(2*b-1,iconf) == Nn(k) .and. sgn_n(2*b,iconf) == Ll(k)) ia = b
+                End Do
+                If (ia == 0) Then
+                    nsh = nsh + 1
+                    sgn_n(2*nsh-1,iconf) = Nn(k)
+                    sgn_n(2*nsh,iconf) = Ll(k)
+                    sgn_q(nsh,iconf) = 0
+                    ia = nsh
+                End If
+                sgn_q(ia,iconf) = sgn_q(ia,iconf) + nq(i)
+            End Do
+            nsg(iconf) = nsh
+            ! order-independent hash of the multiset of (n, l, q)
+            hsh(iconf) = 0_int64
+            Do b = 1, nsh
+                hsh(iconf) = hsh(iconf) + mix64(Int(sgn_n(2*b-1,iconf),int64)*1000003_int64 + &
+                             Int(sgn_n(2*b,iconf),int64)*1009_int64 + Int(sgn_q(b,iconf),int64))
+            End Do
+            ncfg = ncfg + 1
+            ord(ncfg) = iconf
+        End Do
+        Block
+            Integer(Kind=int64), Allocatable :: hs(:)
+            Allocate(hs(ncfg))
+            hs = hsh(ord(1:ncfg))
+            Call sort_hash(ncfg, hs, ord)
+            Deallocate(hs)
+        End Block
+
+        ! blocks: runs of equal signature in the sorted list (equal hash checked shell by shell)
+        Allocate(blk_first(ncfg+1), blk_cfg(ncfg))
+        nblk = 0
+        Do i = 1, ncfg
+            same = .False.
+            If (i > 1) same = same_sig(ord(i), ord(i-1))
+            If (.not. same) Then
+                nblk = nblk + 1
+                blk_first(nblk) = i
+            End If
+            blk_cfg(i) = ord(i)
+        End Do
+        blk_first(nblk+1) = ncfg + 1
+        ! a block may be split by a hash tie between different signatures; merge equal signatures that
+        ! are not adjacent (rare) by a final pass that compares block heads
+        Call merge_blocks()
+
+        ! owner rank of every block: estimated cost nbk^2 * (determinants per configuration), largest
+        ! first to the least loaded rank (the same on every rank)
+        Allocate(own(nblk))
+        own = 0
+        If (par) Then
+            Block
+                Real(dp) :: cost(nblk), load(0:npes-1)
+                Logical :: taken(nblk)
+                Integer :: nd_, kb
+                Do ib = 1, nblk
+                    nbk = 0
+                    nd_ = 0
+                    Do i = blk_first(ib), blk_first(ib+1)-1
+                        nbk = nbk + ndcs(nc_neq(blk_cfg(i)))
+                        nd_ = nd_ + Ndc(blk_cfg(i))
+                    End Do
+                    cost(ib) = Real(nbk,dp)**2 * Real(nd_,dp) / (blk_first(ib+1)-blk_first(ib))
+                End Do
+                load = 0.d0
+                taken = .False.
+                Do kb = 1, nblk
+                    ib = Maxloc(cost, 1, Mask=.not. taken)
+                    taken(ib) = .True.
+                    ir = Minloc(load, 1) - 1
+                    own(ib) = ir
+                    load(ir) = load(ir) + cost(ib)
+                End Do
+            End Block
+        End If
+
+        Allocate(wtop(ntop,nlev,3), stop_(ntop,nlev,3), wsum(nlev), wsum2(nlev), xl(nlev), xs(nlev))
+        wtop = -1.d0
+        stop_ = ''
+        wsum = 0.d0
+        wsum2 = 0.d0
+        xl = 0.d0
+        xs = 0.d0
+        devmax = 0.d0
+        leakmax = 0.d0
+        nmax_blk = 0
+        Allocate(idet1(Ne), idet2(Ne))
+
+        Do ib = 1, nblk
+            ! CSFs of the block
+            nbk = 0
+            Do i = blk_first(ib), blk_first(ib+1)-1
+                nbk = nbk + ndcs(nc_neq(blk_cfg(i)))
+            End Do
+            If (nbk == 0) Cycle
+            nmax_blk = Max(nmax_blk, nbk)
+            If (own(ib) /= mype) Cycle
+            ihead = blk_cfg(blk_first(ib))
+
+            ! parent shell c: the open n l shell of lowest orbital index (else the shell of lowest index)
+            iconf = ihead
+            k = 0
+            Do i = ni_conf(iconf), nf_conf(iconf)
+                If (shell_open(iconf, nip(i))) Then
+                    If (k == 0) k = nip(i)
+                    If (k > 0) k = Min(k, nip(i))
+                End If
+            End Do
+            If (k == 0) k = Minval(nip(ni_conf(iconf):nf_conf(iconf)))
+            nc_core = Nn(k)
+            l_core = Ll(k)
+            q_core = 0
+            Do b = 1, nsg(iconf)
+                If (sgn_n(2*b-1,iconf) == nc_core .and. sgn_n(2*b,iconf) == l_core) q_core = sgn_q(b,iconf)
+            End Do
+            ! other relativistic subshells of the block, in orbital order
+            Block
+                Logical :: used(Ns)
+                used = .False.
+                Do a = blk_first(ib), blk_first(ib+1)-1
+                    Do i = ni_conf(blk_cfg(a)), nf_conf(blk_cfg(a))
+                        k = nip(i)
+                        If (.not. (Nn(k) == nc_core .and. Ll(k) == l_core)) used(k) = .True.
+                    End Do
+                End Do
+                no = Count(used)
+                Allocate(obo(no))
+                no = 0
+                Do k = 1, Ns
+                    If (used(k)) Then
+                        no = no + 1
+                        obo(no) = k
+                    End If
+                End Do
+            End Block
+            ! operators: 1 L, 2 S (all), 3 L_c, 4 S_c, 5 J_c, 5+k J_{o_k}, 5+no+k J(c+o_1..o_k), k < no
+            nop = 5 + no + Max(no-1, 0)
+            Allocate(otype(nop), wst(Nst,nop))
+            otype(1:5) = [1, 2, 1, 2, 3]
+            otype(6:nop) = 3
+            Do i = 1, Nst
+                k = Nh(i)
+                wc(i) = Merge(1.d0, 0.d0, Nn(k) == nc_core .and. Ll(k) == l_core)
+                wst(i,1:2) = 1.d0
+                wst(i,3:5) = wc(i)
+                Do a = 1, no
+                    wst(i,5+a) = Merge(1.d0, 0.d0, k == obo(a))
+                End Do
+                Do a = 1, no-1
+                    wst(i,5+no+a) = Merge(1.d0, 0.d0, wc(i) > 0.d0 .or. Any(obo(1:a) == k))
+                End Do
+            End Do
+
+            ! groups: equal occupations of the subshells o_1..o_no. L_c, S_c and the J-type operators
+            ! conserve them, so their matrices are stored per group; the configurations of the block are
+            ! reordered group by group, so that every group is a contiguous range of the block CSFs
+            Block
+                Integer, Allocatable :: okc(:,:), gtmp(:), cfgs(:)
+                Integer :: nbq_, q0_, p_, r_
+                q0_ = blk_first(ib) - 1
+                nbq_ = blk_first(ib+1) - blk_first(ib)
+                Allocate(okc(no,nbq_), gtmp(nbq_), cfgs(nbq_), gcf(blk_first(ib):blk_first(ib+1)-1))
+                Do p_ = 1, nbq_
+                    Do a = 1, no
+                        okc(a,p_) = occ_of(blk_cfg(q0_+p_), obo(a))
+                    End Do
+                End Do
+                gtmp = 0
+                ngrp = 0
+                Do p_ = 1, nbq_
+                    If (gtmp(p_) /= 0) Cycle
+                    ngrp = ngrp + 1
+                    gtmp(p_) = ngrp
+                    Do r_ = p_+1, nbq_
+                        If (gtmp(r_) == 0) Then
+                            If (All(okc(:,r_) == okc(:,p_))) gtmp(r_) = ngrp
+                        End If
+                    End Do
+                End Do
+                n = 0
+                Do g = 1, ngrp
+                    Do p_ = 1, nbq_
+                        If (gtmp(p_) /= g) Cycle
+                        n = n + 1
+                        cfgs(n) = blk_cfg(q0_+p_)
+                        gcf(q0_+n) = g
+                    End Do
+                End Do
+                blk_cfg(q0_+1:q0_+nbq_) = cfgs
+                Deallocate(okc, gtmp, cfgs)
+            End Block
+
+            Allocate(cfg_off(blk_first(ib):blk_first(ib+1)-1), csf_cfg(nbk), csf_ic(nbk))
+            ! determinants of the block, in the (permuted) order of jbasis/ccj; Iarr is freed by now
+            Allocate(dl(blk_first(ib):blk_first(ib+1)-1))
+            Do i = blk_first(ib), blk_first(ib+1)-1
+                Call conf_dets(blk_cfg(i), Ndc(blk_cfg(i)), dl(i)%d)
+            End Do
+            n = 0
+            Do i = blk_first(ib), blk_first(ib+1)-1
+                iconf = blk_cfg(i)
+                cfg_off(i) = n
+                Do ic = 1, ndcs(nc_neq(iconf))
+                    n = n + 1
+                    csf_cfg(n) = iconf
+                    csf_ic(n) = ic
+                End Do
+            End Do
+            ! CSF range of every group: gs(g)+1 .. gs(g)+gn(g); its matrices at opg(goff(g)+1:goff(g+1),.)
+            Allocate(gs(ngrp), gn(ngrp), gfc(ngrp), goff(ngrp+1))
+            gn = 0
+            gs = -1
+            Do i = blk_first(ib), blk_first(ib+1)-1
+                g = gcf(i)
+                If (gs(g) < 0) Then
+                    gs(g) = cfg_off(i)
+                    gfc(g) = blk_cfg(i)
+                End If
+                gn(g) = gn(g) + ndcs(nc_neq(blk_cfg(i)))
+            End Do
+            goff(1) = 0
+            Do g = 1, ngrp
+                goff(g+1) = goff(g) + gn(g)**2
+            End Do
+            ! level vectors on the block CSFs
+            Allocate(cb(nbk,nlev))
+            Do n = 1, nbk
+                cb(n,:) = cc(mdcs(csf_cfg(n)) + csf_ic(n), :)
+            End Do
+
+            ! operators in the CSF basis of the block, in units of 4 (eigenvalues (2x)(2x+2)):
+            ! opf(:,:,1:2) = L^2, S^2 (full); opg(:,op) for op = 3..nop (per group)
+            Allocate(opf(nbk,nbk,2), opg(goff(ngrp+1),3:nop))
+            opf = 0.d0
+            opg = 0.d0
+            Call Cpu_time(tb0)
+            tmv = 0.d0
+            tmm = 0.d0
+            Call build_fast()
+            If (icomp_on >= 3) Then
+            ! CONF_CSF_COMP=3: L^2, S^2, L_c^2, S_c^2 again from all determinant pairs (lsj_det formulas)
+            Do a = blk_first(ib), blk_first(ib+1)-1
+                iconf = blk_cfg(a)
+                ndi = Ndc(iconf)
+                nci = ndcs(nc_neq(iconf))
+                If (nci == 0) Cycle
+                Do b = a, blk_first(ib+1)-1
+                    jconf = blk_cfg(b)
+                    ndj = Ndc(jconf)
+                    ncj = ndcs(nc_neq(jconf))
+                    If (ncj == 0) Cycle
+                    Allocate(aij(nci,ncj,4), y(nch,ncj,4))
+                    aij = 0.d0
+                    Do n0 = 1, ndi, nch
+                        n1e = Min(ndi, n0+nch-1)
+                        y = 0.d0
+                        Do n = n0, n1e
+                            idet1 = dl(a)%d(:,n)
+                            Do k = 1, ndj
+                                idet2 = dl(b)%d(:,k)
+                                Call lsc_det(idet1, idet2, t)
+                                Do op = 1, 4
+                                    If (t(op) == 0.d0) Cycle
+                                    Do jc = 1, ncj
+                                        y(n-n0+1,jc,op) = y(n-n0+1,jc,op) + t(op) * &
+                                            ccj_module(iplace_cj(nc_neq(jconf)) + k + (jc-1)*ndj)
+                                    End Do
+                                End Do
+                            End Do
+                        End Do
+                        Do op = 1, 4
+                            Call DGEMM('T', 'N', nci, ncj, n1e-n0+1, 1.d0, &
+                                       ccj_module(iplace_cj(nc_neq(iconf))+n0), ndi, y(1,1,op), nch, &
+                                       1.d0, aij(1,1,op), nci)
+                        End Do
+                    End Do
+                    Do op = 1, 2
+                        opf(cfg_off(a)+1:cfg_off(a)+nci, cfg_off(b)+1:cfg_off(b)+ncj, op) = aij(:,:,op)
+                        If (b /= a) opf(cfg_off(b)+1:cfg_off(b)+ncj, cfg_off(a)+1:cfg_off(a)+nci, op) = &
+                            Transpose(aij(:,:,op))
+                    End Do
+                    Do op = 3, 4
+                        If (gcf(a) == gcf(b)) Then
+                            g = gcf(a)
+                            Do jc = 1, ncj
+                                Do ia = 1, nci
+                                    opg(goff(g) + cfg_off(a)-gs(g) + ia + (cfg_off(b)-gs(g)+jc-1)*gn(g), op) = &
+                                        aij(ia,jc,op)
+                                    opg(goff(g) + cfg_off(b)-gs(g) + jc + (cfg_off(a)-gs(g)+ia-1)*gn(g), op) = &
+                                        aij(ia,jc,op)
+                                End Do
+                            End Do
+                        Else
+                            leakmax = Max(leakmax, Maxval(Abs(aij(:,:,op))))
+                        End If
+                    End Do
+                    Deallocate(aij, y)
+                End Do
+            End Do
+            End If
+
+            Call Cpu_time(tb1)
+            ! ---- per group: L_c^2, S_c^2 (shared by LS and J1j)
+            Allocate(gv(ngrp))
+            Do g = 1, ngrp
+                If (gn(g) == 0) Cycle
+                Call group_start(g)
+                Do op = 3, 4
+                    Call refine_group(g, op)
+                End Do
+            End Do
+
+            ! ---- LS: in every (L_c, S_c) eigenspace (spread over the groups), L^2 and then S^2
+            Call ls_spaces()
+
+            ! ---- J1j: per group, J_c^2, J_{o_k}^2 and the chain J^2(c+o_1..o_k)
+            Block
+                Integer :: gg, cl, nk, ik
+                Integer :: okg(no)
+                Real(dp), Allocatable :: z(:,:), wv(:), wk(:,:)
+                Character(Len=lstr), Allocatable :: keys(:)
+                Allocate(wv(nlev))
+                Do gg = 1, ngrp
+                    If (gn(gg) == 0) Cycle
+                    Do op = 5, nop
+                        Call refine_group(gg, op)
+                    End Do
+                    Do a = 1, no
+                        okg(a) = occ_of(gfc(gg), obo(a))
+                    End Do
+                    ! J1j/c: the same weights summed over the core term at fixed outer labels (one group
+                    ! holds all core terms of given outer occupations)
+                    Allocate(keys(gv(gg)%ns), wk(nlev,gv(gg)%ns))
+                    nk = 0
+                    Do cl = 1, gv(gg)%ns
+                        Allocate(z(gv(gg)%ln(cl),nlev))
+                        Call DGEMM('T', 'N', gv(gg)%ln(cl), nlev, gn(gg), 1.d0, gv(gg)%v(1,gv(gg)%st(cl)), gn(gg), &
+                                   cb(gs(gg)+1,1), nbk, 0.d0, z, gv(gg)%ln(cl))
+                        Do j = 1, nlev
+                            wv(j) = Sum(z(:,j)**2)
+                        End Do
+                        Deallocate(z)
+                        Call j1j_string(okg, gv(gg)%lb(:,cl), str)
+                        Call add_w(2, wv, str, 0, 0)
+                        Call j1j_string(okg, gv(gg)%lb(:,cl), str, nocore=.True.)
+                        ik = 0
+                        Do k = 1, nk
+                            If (keys(k) == str) ik = k
+                        End Do
+                        If (ik == 0) Then
+                            nk = nk + 1
+                            ik = nk
+                            keys(ik) = str
+                            wk(:,ik) = 0.d0
+                        End If
+                        wk(:,ik) = wk(:,ik) + wv
+                        If (icomp_on >= 2) Write(*,'(A,I0,4(1X,I0),99(1X,I0))') 'CSF_COMP J1j ', ib, gv(gg)%ln(cl), &
+                            l_core, q_core, no, (Ll(obo(k)), Jj(obo(k)), okg(k), k=1,no), gv(gg)%lb(3:nop,cl)
+                    End Do
+                    Do ik = 1, nk
+                        Call add_w(3, wk(:,ik), keys(ik), 0, 0)
+                    End Do
+                    Deallocate(keys, wk)
+                End Do
+                Deallocate(wv)
+            End Block
+            Call Cpu_time(tb2)
+            If (icomp_on >= 2) Write(*,'(A,I0,A,I0,A,I0,A,I0,A,F9.2,A,F8.2,A,F8.2,A,F9.2,A)') 'CSF_COMP block ', ib, ': ', &
+                blk_first(ib+1)-blk_first(ib), ' configurations, ', nbk, ' CSFs, ', ngrp, &
+                ' groups; operators ', tb1-tb0, ' s (moves ', tmv, ', products ', tmm, &
+                '), diagonalization and weights ', tb2-tb1, ' s'
+            Deallocate(opf, opg, gv, cb, gs, gn, gfc, goff, gcf, cfg_off, csf_cfg, csf_ic, dl, obo, otype, wst)
+        End Do
+        Call Cpu_time(tend)
+
+        ! results of all ranks to the master: sums, maxima, and the top terms of every rank
+        If (par) Then
+            n = 4*nlev + 3
+            Allocate(red(n), red2(n))
+            red(1:nlev) = wsum
+            red(nlev+1:2*nlev) = wsum2
+            red(2*nlev+1:3*nlev) = xl
+            red(3*nlev+1:4*nlev) = xs
+            Call MPI_Allreduce(red(1:4*nlev), red2(1:4*nlev), 4*nlev, MPI_DOUBLE_PRECISION, MPI_SUM, &
+                               MPI_COMM_WORLD, ierr)
+            red(4*nlev+1:n) = [devmax, leakmax, tend-tstart]
+            Call MPI_Allreduce(red(4*nlev+1:n), red2(4*nlev+1:n), 3, MPI_DOUBLE_PRECISION, MPI_MAX, &
+                               MPI_COMM_WORLD, ierr)
+            wsum = red2(1:nlev)
+            wsum2 = red2(nlev+1:2*nlev)
+            xl = red2(2*nlev+1:3*nlev)
+            xs = red2(3*nlev+1:4*nlev)
+            devmax = red2(4*nlev+1)
+            leakmax = red2(4*nlev+2)
+            tstart = 0.d0
+            tend = red2(4*nlev+3)
+            k = ntop*nlev*3
+            If (mype == 0) Then
+                Allocate(wall(k*npes), sall(ntop,nlev,3,0:npes-1))
+            Else
+                Allocate(wall(1), sall(1,1,1,1))
+            End If
+            Call MPI_Gather(wtop, k, MPI_DOUBLE_PRECISION, wall, k, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
+            Call MPI_Gather(stop_, k*lstr, MPI_CHARACTER, sall, k*lstr, MPI_CHARACTER, 0, MPI_COMM_WORLD, ierr)
+            If (mype == 0) Then
+                wtop = -1.d0
+                stop_ = ''
+                Do ir = 0, npes-1
+                    Do a = 1, 3
+                        Do j = 1, nlev
+                            Do i = 1, ntop
+                                t(1) = wall(ir*k + i + (j-1)*ntop + (a-1)*ntop*nlev)
+                                If (t(1) < 0.d0) Exit
+                                Call put_top(a, j, t(1), sall(i,j,a,ir))
+                            End Do
+                        End Do
+                    End Do
+                End Do
+            End If
+            Deallocate(red, red2, wall, sall)
+        End If
+
+        If (mype == 0) Then
+        ! output, appended to CSF.RES
+        Open(newunit=iu,file='CSF.RES',status='UNKNOWN',position='APPEND',action='WRITE',iostat=ios)
+        If (ios /= 0) Then
+            Write(*,'(4X,A)') 'WARNING: cannot open CSF.RES; level composition not written'
+        Else
+            Write(iu,'(/1X,A,I0,A)') 'Level composition in three coupling schemes (up to ', ntop, &
+                ' terms per level)'
+            Write(iu,'(1X,A)') 'core = the open n l shell of lowest orbital index of each configuration'
+            Write(iu,'(1X,A)') 'jj   : the kCSF=3 CSFs themselves, see the table above'
+            Write(iu,'(1X,A)') 'LS   : total L and S, with the LS term of the core shell in parentheses'
+            Write(iu,'(1X,A)') 'J1j  : the core LS coupled to its J_c; the other subshells in orbital'
+            Write(iu,'(1X,A)') '       order, (J_k) and [J of all subshells up to k] as above'
+            Write(iu,'(1X,A)') 'J1j/c: J1j weights summed over the core term (L_c S_c J_c) at fixed'
+            Write(iu,'(1X,A)') '       labels of the other subshells'
+            ! examples from this run: the leading LS and J1j terms of level 1
+            If (wtop(1,1,1) >= 0.d0) Call write_wrapped(iu, ' e.g. LS : ', Trim(stop_(1,1,1)))
+            If (wtop(1,1,2) >= 0.d0) Call write_wrapped(iu, ' e.g. J1j: ', Trim(stop_(1,1,2)))
+            Write(iu,'(1X,A)') 'Weights within a scheme sum to 1 (checked at the end). purity = largest'
+            Write(iu,'(1X,A)') 'weight of a scheme (jj: the leading CSF above); the scheme with the'
+            Write(iu,'(1X,A)') 'largest purity is marked "->". L, S = effective values from <L^2>,'
+            Write(iu,'(1X,A)') '<S^2>, as in FINAL.RES. Same radial approximation as lsj (KLSJ=1):'
+            Write(iu,'(1X,A)') 'equal radial functions for j = l -+ 1/2. CONF_CSF_COMP=0: no composition.'
+            Write(iu,'(1X,79("="))')
+            Write(iu,'(1X,A3,A5,2X,A5,A9,2X,A)') 'N', 'J', 'basis', 'weight', 'term'
+            Do j = 1, nlev
+                Write(iu,'(1X,79("-"))')
+                Do a = 1, 3
+                    Do i = 1, ntop
+                        If (wtop(i,j,a) < 0.d0) Exit
+                        Write(str,'(1X,I3,F5.1,2X,A5,F9.6,2X)') j, 0.5d0*mj, sname(a), wtop(i,j,a)
+                        Call write_wrapped(iu, str(1:27), Trim(stop_(i,j,a)))
+                    End Do
+                End Do
+                t(1) = jjp(j)
+                t(2) = Max(wtop(1,j,2),0.d0)
+                t(3) = Max(wtop(1,j,1),0.d0)
+                i = Maxloc(t(1:3), 1)
+                Write(iu,'(1X,I3,A,F7.4,A,F7.4,A,F7.4,3X,A)') j, '  purity: jj', t(1), '   J1j', t(2), &
+                    '   LS', t(3), '-> '//Trim(Merge('jj ', Merge('J1j', 'LS ', i == 2), i == 1))
+                Write(iu,'(1X,I3,A,F10.6,A,F10.6)') j, '  L =', 0.5d0*(Sqrt(xl(j)+1.d0)-1.d0), &
+                    '   S =', 0.5d0*(Sqrt(xs(j)+1.d0)-1.d0)
+            End Do
+            Write(iu,'(1X,79("="))')
+            Write(iu,'(1X,A,I0,A,I0,A)') 'blocks (nonrelativistic configurations): ', nblk, ', largest ', &
+                nmax_blk, ' CSFs'
+            Write(iu,'(1X,A,ES9.2,A,ES9.2)') 'max |eigenvalue - integer value| = ', devmax, &
+                ';  max J1j leakage = ', leakmax
+            Write(iu,'(1X,A,ES9.2,A,ES9.2)') 'max |sum of weights - 1|: LS ', Maxval(Abs(wsum(1:nlev)-1.d0)), &
+                ',  J1j ', Maxval(Abs(wsum2(1:nlev)-1.d0))
+            Close(iu)
+        End If
+        Write(*,'(4X,A,I0,A,I0,A,I0,A,ES9.2,A,F9.1,A)') 'kCSF=3: LS/J1j composition of ', nlev, &
+            ' levels written to CSF.RES (', nblk, ' blocks on ', Merge(npes, 1, par), ' ranks, max |eig - int| = ', &
+            devmax, ', ', tend-tstart, ' s on the slowest rank)'
+        If (devmax > 1.d-6 .or. leakmax > 1.d-6) Write(*,'(4X,A,2ES10.2)') &
+            'WARNING: csf_composition: non-integer L^2/S^2 eigenvalues or J1j leakage:', devmax, leakmax
+        End If
+
+        Deallocate(cc, jjp, pll, p0l, pls, p0s, w1, wc, sgn_n, sgn_q, nsg, hsh, ord, blk_first, blk_cfg, own)
+        Deallocate(wtop, stop_, wsum, wsum2, xl, xs, idet1, idet2)
+
+    Contains
+
+        Integer(Kind=int64) Function mix64(x)
+            ! splitmix64 finalizer (wrapping arithmetic on the bit pattern)
+            Integer(Kind=int64), Intent(In) :: x
+            Integer(Kind=int64) :: z
+            z = x + 7046029254386353131_int64
+            z = Ieor(z, Shiftr(z, 30))
+            z = z * (-4658895280553007687_int64)
+            z = Ieor(z, Shiftr(z, 27))
+            z = z * (-7723592293110705685_int64)
+            mix64 = Ieor(z, Shiftr(z, 31))
+        End Function mix64
+
+        Logical Function same_sig(i1, i2)
+            Integer, Intent(In) :: i1, i2
+            Integer :: p, r
+            Logical :: found
+            same_sig = nsg(i1) == nsg(i2)
+            If (.not. same_sig) Return
+            Do p = 1, nsg(i1)
+                found = .False.
+                Do r = 1, nsg(i2)
+                    If (sgn_n(2*p-1,i1) == sgn_n(2*r-1,i2) .and. sgn_n(2*p,i1) == sgn_n(2*r,i2) .and. &
+                        sgn_q(p,i1) == sgn_q(r,i2)) found = .True.
+                End Do
+                If (.not. found) Then
+                    same_sig = .False.
+                    Return
+                End If
+            End Do
+        End Function same_sig
+
+        Subroutine merge_blocks()
+            ! join blocks with equal signatures (only needed after a hash collision inside a run)
+            Integer :: p, r, s, nb2
+            Integer, Allocatable :: tag(:), nf(:), ncf(:)
+            Logical :: any_merge
+            Allocate(tag(nblk))
+            any_merge = .False.
+            Do p = 1, nblk
+                tag(p) = p
+                Do r = 1, p-1
+                    If (tag(r) /= r) Cycle
+                    If (hsh(blk_cfg(blk_first(r))) /= hsh(blk_cfg(blk_first(p)))) Cycle
+                    If (same_sig(blk_cfg(blk_first(r)), blk_cfg(blk_first(p)))) Then
+                        tag(p) = r
+                        any_merge = .True.
+                        Exit
+                    End If
+                End Do
+            End Do
+            If (.not. any_merge) Then
+                Deallocate(tag)
+                Return
+            End If
+            Allocate(nf(ncfg), ncf(nblk+1))
+            s = 0
+            nb2 = 0
+            Do p = 1, nblk
+                If (tag(p) /= p) Cycle
+                nb2 = nb2 + 1
+                ncf(nb2) = s + 1
+                Do r = p, nblk
+                    If (tag(r) /= p) Cycle
+                    Do i = blk_first(r), blk_first(r+1)-1
+                        s = s + 1
+                        nf(s) = blk_cfg(i)
+                    End Do
+                End Do
+            End Do
+            ncf(nb2+1) = s + 1
+            nblk = nb2
+            blk_cfg(1:ncfg) = nf(1:ncfg)
+            blk_first(1:nblk+1) = ncf(1:nblk+1)
+            Deallocate(tag, nf, ncf)
+        End Subroutine merge_blocks
+
+        Subroutine refine(nn_, aop, iop, v, ngr, gst, gln, lb)
+            ! splits every group of columns of v (orthonormal) into eigenspaces of v_g^T aop v_g;
+            ! eigenvalue (2x)(2x+2) gives label lb(iop,.) = 2x, the deviation goes into devmax
+            Integer, Intent(In) :: nn_, iop
+            Real(dp), Intent(In), Contiguous :: aop(:,:)
+            Real(dp), Intent(InOut), Contiguous :: v(:,:)
+            Integer, Intent(InOut) :: ngr, gst(:), gln(:), lb(:,:)
+            Integer :: gq, mg, s1, nnew, p, info, lwork, i0, x2
+            Integer, Allocatable :: nst_(:), nln(:), nlb(:,:)
+            Real(dp), Allocatable :: tt(:,:), bb(:,:), ev(:), work(:)
+            Real(dp) :: xm
+            Allocate(nst_(nn_), nln(nn_), nlb(Size(lb,1),nn_))
+            nnew = 0
+            Do gq = 1, ngr
+                s1 = gst(gq)
+                mg = gln(gq)
+                Allocate(tt(nn_,mg), bb(mg,mg), ev(mg))
+                Call DGEMM('N', 'N', nn_, mg, nn_, 1.d0, aop, nn_, v(1,s1), nn_, 0.d0, tt, nn_)
+                Call DGEMM('T', 'N', mg, mg, nn_, 1.d0, v(1,s1), nn_, tt, nn_, 0.d0, bb, mg)
+                lwork = -1
+                Allocate(work(1))
+                Call DSYEV('V', 'U', mg, bb, mg, ev, work, lwork, info)
+                lwork = Max(1, Int(work(1)))
+                Deallocate(work)
+                Allocate(work(lwork))
+                Call DSYEV('V', 'U', mg, bb, mg, ev, work, lwork, info)
+                Deallocate(work)
+                If (info /= 0) Write(*,'(4X,A,I0)') 'WARNING: csf_composition: DSYEV info = ', info
+                Call DGEMM('N', 'N', nn_, mg, mg, 1.d0, v(1,s1), nn_, bb, mg, 0.d0, tt, nn_)
+                v(:,s1:s1+mg-1) = tt
+                ! clusters of equal eigenvalue (distinct values differ by >= 3)
+                i0 = 1
+                Do p = 2, mg+1
+                    If (p <= mg) Then
+                        If (ev(p) - ev(p-1) < 0.5d0) Cycle
+                    End If
+                    xm = Sum(ev(i0:p-1)) / (p-i0)
+                    x2 = Nint(Sqrt(Max(xm,0.d0)+1.d0) - 1.d0)
+                    devmax = Max(devmax, Maxval(Abs(ev(i0:p-1) - Real(x2*(x2+2),dp))))
+                    nnew = nnew + 1
+                    nst_(nnew) = s1 + i0 - 1
+                    nln(nnew) = p - i0
+                    nlb(:,nnew) = lb(:,gq)
+                    nlb(iop,nnew) = x2
+                    i0 = p
+                End Do
+                Deallocate(tt, bb, ev)
+            End Do
+            ngr = nnew
+            gst(1:nnew) = nst_(1:nnew)
+            gln(1:nnew) = nln(1:nnew)
+            lb(:,1:nnew) = nlb(:,1:nnew)
+            Deallocate(nst_, nln, nlb)
+        End Subroutine refine
+
+        Subroutine group_start(g_)
+            ! eigenvector state of group g_: the identity, one cluster, no labels
+            Integer, Intent(In) :: g_
+            Integer :: r_
+            Allocate(gv(g_)%v(gn(g_),gn(g_)), gv(g_)%st(gn(g_)), gv(g_)%ln(gn(g_)), gv(g_)%lb(nop,gn(g_)))
+            gv(g_)%v = 0.d0
+            Do r_ = 1, gn(g_)
+                gv(g_)%v(r_,r_) = 1.d0
+            End Do
+            gv(g_)%lb = 0
+            gv(g_)%ns = 1
+            gv(g_)%st(1) = 1
+            gv(g_)%ln(1) = gn(g_)
+        End Subroutine group_start
+
+        Subroutine refine_group(g_, op_)
+            ! split the clusters of group g_ by operator op_ (stored per group)
+            Integer, Intent(In) :: g_, op_
+            Real(dp), Allocatable :: sub(:,:)
+            sub = Reshape(opg(goff(g_)+1:goff(g_+1),op_), [gn(g_), gn(g_)])
+            Call refine(gn(g_), sub, op_, gv(g_)%v, gv(g_)%ns, gv(g_)%st, gv(g_)%ln, gv(g_)%lb)
+            Deallocate(sub)
+        End Subroutine refine_group
+
+        Subroutine ls_spaces()
+            ! LS eigenspaces. For every (L_c, S_c) label: W = the group eigenvectors with that label, as
+            ! columns over the block CSFs (block-sparse, one group per column); L^2 and S^2 are projected
+            ! on W (W^T L^2 W, cost ~ 2 nbk sum_g gn(g)^2 per operator over all labels) and refined there
+            Integer :: npair, p_, r_, m, g_, s_, l_, nq_, cl, lv, nm, mr
+            Integer, Allocatable :: pg(:), pc(:), mem(:), moff(:), qst(:), qln(:), qlb(:,:)
+            Logical, Allocatable :: done_(:)
+            Real(dp), Allocatable :: tm(:,:), ml(:,:,:), yw(:,:), q(:,:), z(:,:), wv(:)
+            npair = 0
+            Do g_ = 1, ngrp
+                If (gn(g_) > 0) npair = npair + gv(g_)%ns
+            End Do
+            Allocate(pg(npair), pc(npair), done_(npair), mem(npair), moff(npair+1), wv(nlev))
+            npair = 0
+            Do g_ = 1, ngrp
+                If (gn(g_) == 0) Cycle
+                Do cl = 1, gv(g_)%ns
+                    npair = npair + 1
+                    pg(npair) = g_
+                    pc(npair) = cl
+                End Do
+            End Do
+            done_ = .False.
+            Do p_ = 1, npair
+                If (done_(p_)) Cycle
+                nm = 0
+                m = 0
+                Do r_ = p_, npair
+                    If (done_(r_)) Cycle
+                    If (gv(pg(r_))%lb(3,pc(r_)) /= gv(pg(p_))%lb(3,pc(p_))) Cycle
+                    If (gv(pg(r_))%lb(4,pc(r_)) /= gv(pg(p_))%lb(4,pc(p_))) Cycle
+                    done_(r_) = .True.
+                    nm = nm + 1
+                    mem(nm) = r_
+                    moff(nm) = m
+                    m = m + gv(pg(r_))%ln(pc(r_))
+                End Do
+                moff(nm+1) = m
+                Allocate(tm(nbk,m), ml(m,m,2), yw(m,nlev), q(m,m), qst(m), qln(m), qlb(4,m))
+                Do l_ = 1, 2
+                    ! tm = O W, then ml = W^T tm
+                    Do r_ = 1, nm
+                        g_ = pg(mem(r_))
+                        s_ = gv(g_)%st(pc(mem(r_)))
+                        mr = moff(r_+1) - moff(r_)
+                        Call DGEMM('N', 'N', nbk, mr, gn(g_), 1.d0, opf(1,gs(g_)+1,l_), nbk, &
+                                   gv(g_)%v(1,s_), gn(g_), 0.d0, tm(1,moff(r_)+1), nbk)
+                    End Do
+                    Do r_ = 1, nm
+                        g_ = pg(mem(r_))
+                        s_ = gv(g_)%st(pc(mem(r_)))
+                        mr = moff(r_+1) - moff(r_)
+                        Call DGEMM('T', 'N', mr, m, gn(g_), 1.d0, gv(g_)%v(1,s_), gn(g_), &
+                                   tm(gs(g_)+1,1), nbk, 0.d0, ml(moff(r_)+1,1,l_), m)
+                    End Do
+                End Do
+                ! level amplitudes on W
+                Do r_ = 1, nm
+                    g_ = pg(mem(r_))
+                    s_ = gv(g_)%st(pc(mem(r_)))
+                    mr = moff(r_+1) - moff(r_)
+                    Call DGEMM('T', 'N', mr, nlev, gn(g_), 1.d0, gv(g_)%v(1,s_), gn(g_), &
+                               cb(gs(g_)+1,1), nbk, 0.d0, yw(moff(r_)+1,1), m)
+                End Do
+                q = 0.d0
+                Do r_ = 1, m
+                    q(r_,r_) = 1.d0
+                End Do
+                nq_ = 1
+                qst(1) = 1
+                qln(1) = m
+                qlb = 0
+                qlb(3,1) = gv(pg(p_))%lb(3,pc(p_))
+                qlb(4,1) = gv(pg(p_))%lb(4,pc(p_))
+                Call refine(m, ml(:,:,1), 1, q, nq_, qst, qln, qlb)
+                Call refine(m, ml(:,:,2), 2, q, nq_, qst, qln, qlb)
+                Do cl = 1, nq_
+                    Allocate(z(qln(cl),nlev))
+                    Call DGEMM('T', 'N', qln(cl), nlev, m, 1.d0, q(1,qst(cl)), m, yw, m, 0.d0, z, qln(cl))
+                    Do lv = 1, nlev
+                        wv(lv) = Sum(z(:,lv)**2)
+                    End Do
+                    Deallocate(z)
+                    Call ls_string(ihead, qlb(1:4,cl), str)
+                    Call add_w(1, wv, str, qlb(1,cl), qlb(2,cl))
+                    If (icomp_on >= 2) Write(*,'(A,I0,1X,I0,5(1X,I0),2X,A)') 'CSF_COMP LS ', ib, nbk, &
+                        qlb(1:4,cl), qln(cl), Trim(str)
+                End Do
+                Deallocate(tm, ml, yw, q, qst, qln, qlb)
+            End Do
+            Deallocate(pg, pc, done_, mem, moff, wv)
+        End Subroutine ls_spaces
+
+        Subroutine add_w(isch, wv, lstr_, x2l, x2s)
+            ! weights wv(1:nlev) of one term (isch = 1 LS, with 2L = x2l, 2S = x2s; 2 J1j; 3 J1j summed
+            ! over the core term)
+            Integer, Intent(In) :: isch, x2l, x2s
+            Real(dp), Intent(In) :: wv(:)
+            Character(Len=*), Intent(In) :: lstr_
+            Integer :: lv
+            Do lv = 1, nlev
+                If (isch == 1) Then
+                    wsum(lv) = wsum(lv) + wv(lv)
+                    xl(lv) = xl(lv) + wv(lv) * x2l*(x2l+2)
+                    xs(lv) = xs(lv) + wv(lv) * x2s*(x2s+2)
+                Else If (isch == 2) Then
+                    wsum2(lv) = wsum2(lv) + wv(lv)
+                End If
+                Call put_top(isch, lv, wv(lv), lstr_)
+            End Do
+        End Subroutine add_w
+
+        Subroutine put_top(isch, lv, wv, lstr_)
+            Integer, Intent(In) :: isch, lv
+            Real(dp), Intent(In) :: wv
+            Character(Len=*), Intent(In) :: lstr_
+            Integer :: p
+            If (wv <= wtop(ntop,lv,isch)) Return
+            p = ntop
+            Do While (p > 1)
+                If (wtop(p-1,lv,isch) >= wv) Exit
+                wtop(p,lv,isch) = wtop(p-1,lv,isch)
+                stop_(p,lv,isch) = stop_(p-1,lv,isch)
+                p = p - 1
+            End Do
+            wtop(p,lv,isch) = wv
+            stop_(p,lv,isch) = lstr_
+        End Subroutine put_top
+
+        Logical Function shell_open(iconf_, korb)
+            ! the n l shell of orbital korb is open in configuration iconf_
+            Integer, Intent(In) :: iconf_, korb
+            Integer :: r_
+            shell_open = .False.
+            Do r_ = 1, nsg(iconf_)
+                If (sgn_n(2*r_-1,iconf_) == Nn(korb) .and. sgn_n(2*r_,iconf_) == Ll(korb)) &
+                    shell_open = sgn_q(r_,iconf_) > 0 .and. sgn_q(r_,iconf_) < 4*Ll(korb)+2
+            End Do
+        End Function shell_open
+
+        Subroutine ls_string(iconf_, lb, s)
+            ! "4f6(7F) 6s 5d  9D": n l shells in orbital order, the parent term after the parent shell
+            ! if it is open, then the total term
+            Integer, Intent(In) :: iconf_, lb(4)
+            Character(Len=*), Intent(Out) :: s
+            Integer :: r_, kk, qq
+            Logical :: done(Ns)
+            Character(Len=32) :: tok
+            s = ''
+            done = .False.
+            Do kk = 1, Ns
+                If (done(kk)) Cycle
+                If (.not. Any(nip(ni_conf(iconf_):nf_conf(iconf_)) == kk)) Cycle
+                qq = 0
+                Do r_ = 1, nsg(iconf_)
+                    If (sgn_n(2*r_-1,iconf_) == Nn(kk) .and. sgn_n(2*r_,iconf_) == Ll(kk)) qq = sgn_q(r_,iconf_)
+                End Do
+                If (qq == 0) Cycle
+                Do r_ = kk, Ns
+                    If (Nn(r_) == Nn(kk) .and. Ll(r_) == Ll(kk)) done(r_) = .True.
+                End Do
+                Write(tok,'(I0,A1)') Nn(kk), OrbLabels(Ll(kk)+1)
+                If (qq > 1) Write(tok,'(A,I0)') Trim(tok), qq
+                If (Nn(kk) == nc_core .and. Ll(kk) == l_core .and. qq < 4*Ll(kk)+2) &
+                    tok = Trim(tok)//'('//Trim(term_str(lb(3),lb(4),-1))//')'
+                s = Trim(s)//' '//tok
+            End Do
+            s = Trim(AdjustL(s))//'  '//Trim(term_str(lb(1),lb(2),-1))
+        End Subroutine ls_string
+
+        Subroutine j1j_string(oq, lb, s, nocore)
+            ! "4f6(7F1) 6s1/2(1/2)[3/2] 5d3/2(3/2)[0]": parent shell with term and J, then the other
+            ! subshells in orbital order with (J_k) if open and [J of everything up to k] once two parts are open.
+            ! nocore: without the core term ("4f6 6s1/2(1/2)[3/2] 5d3/2(3/2)[0]"), for the J1j/c sums
+            Integer, Intent(In) :: oq(:), lb(:)
+            Character(Len=*), Intent(Out) :: s
+            Logical, Intent(In), Optional :: nocore
+            Integer :: kk, nopen, x2
+            Character(Len=48) :: tok
+            Character(Len=12) :: s2
+            Write(tok,'(I0,A1)') nc_core, OrbLabels(l_core+1)
+            If (q_core > 1) Write(tok,'(A,I0)') Trim(tok), q_core
+            nopen = 0
+            If (q_core > 0 .and. q_core < 4*l_core+2) Then
+                If (.not. Present(nocore)) Then
+                    tok = Trim(tok)//'('//Trim(term_str(lb(3),lb(4),lb(5)))//')'
+                Else If (.not. nocore) Then
+                    tok = Trim(tok)//'('//Trim(term_str(lb(3),lb(4),lb(5)))//')'
+                End If
+                nopen = 1
+            End If
+            s = tok
+            If (q_core == 0) s = ''
+            Do kk = 1, no
+                If (oq(kk) == 0) Cycle
+                Write(tok,'(I0,A1,I0,"/2")') Nn(obo(kk)), OrbLabels(Ll(obo(kk))+1), Jj(obo(kk))
+                If (oq(kk) > 1) Then
+                    Write(s2,'("^",I0)') oq(kk)
+                    tok = Trim(tok)//s2
+                End If
+                If (oq(kk) < Jj(obo(kk))+1) Then
+                    nopen = nopen + 1
+                    tok = Trim(tok)//'('//Trim(jstr2(lb(5+kk)))//')'
+                    If (nopen > 1) Then
+                        If (kk < no) Then
+                            x2 = lb(5+no+kk)
+                        Else
+                            x2 = mj
+                        End If
+                        tok = Trim(tok)//'['//Trim(jstr2(x2))//']'
+                    End If
+                End If
+                s = Trim(s)//' '//tok
+            End Do
+            s = AdjustL(s)
+        End Subroutine j1j_string
+
+        Function jstr2(j2)
+            Integer, Intent(In) :: j2
+            Character(Len=12) :: jstr2
+            If (Mod(j2,2) == 0) Then
+                Write(jstr2,'(I0)') j2/2
+            Else
+                Write(jstr2,'(I0,"/2")') j2
+            End If
+        End Function jstr2
+
+        Function term_str(x2l, x2s, x2j)
+            ! "7F" (x2j < 0) or "7F1", "6H5/2"; arguments are 2L, 2S, 2J
+            Integer, Intent(In) :: x2l, x2s, x2j
+            Character(Len=24) :: term_str
+            Character(Len=*), Parameter :: lt = 'SPDFGHIKLMNOQRTUVWXYZ'
+            Character(Len=4) :: ls
+            If (x2l/2+1 <= Len(lt)) Then
+                ls = lt(x2l/2+1:x2l/2+1)
+            Else
+                Write(ls,'("[",I0,"]")') x2l/2
+            End If
+            Write(term_str,'(I0,A)') x2s+1, Trim(ls)
+            If (x2j >= 0) Then
+                If (Mod(x2j,2) == 0) Then
+                    Write(term_str,'(A,I0)') Trim(term_str), x2j/2
+                Else
+                    Write(term_str,'(A,I0,"/2")') Trim(term_str), x2j
+                End If
+            End If
+        End Function term_str
+
+        Subroutine build_fast()
+            ! 4 O^2 of the block in its CSF basis from one-electron moves: opf(:,:,1:2) = L^2, S^2 (full),
+            ! opg(:,op) = L_c^2, S_c^2 (op 3, 4) and the J-type operators (op 5..nop, type otype, orbital
+            ! mask wst), per group. For every target configuration tb of the block and every source
+            ! configuration sa that differs from it by at most one electron (always within one n l),
+            ! X = O C_sa on the determinants of tb, O = l_{+1}, s_{+1} (target 2M = Jm+2) or l_z, s_z
+            ! (target 2M = Jm). Then O^2(sa,sc) += 4*2 X_sa^T X_sc (raising) or 4 X_sa^T X_sc (z), and for
+            ! the z part also O^2(tb,sa) += 4 C_tb^T X_sa. Sources: L, S all; L_c, S_c the group of tb (a
+            ! move inside shell c keeps the other occupations); J-type operators tb itself (they conserve
+            ! every subshell occupation). A move that lands in tb from another source with a nonzero
+            ! element of such an operator would be lost: its size goes into leakmax. The upper triangle in
+            ! configuration order is accumulated and mirrored at the end.
+            Integer :: sp, tq, aq, ndb, nsrc, isrc, jsrc, nn_, p, sst, bst, it, idx, sg, totc, totg, op_
+            Integer :: cfa, cfc, ncia, ncic, ndia, tcf, ntg, nbq, q0, gq, nct, nj, ldg, ra, rc, rt, ii, jj
+            Integer, Allocatable :: dt(:,:), prm(:), srcq(:), soff(:), coff(:), occ(:,:), tg(:,:), ntgs(:), dnew(:)
+            Real(dp), Allocatable :: x(:,:,:), xc(:,:,:), xj(:,:,:), crow(:), sq(:,:)
+            Real(dp) :: v(3), val, fac
+            Logical :: ingrp, self
+
+            nbq = blk_first(ib+1) - blk_first(ib)
+            q0 = blk_first(ib) - 1
+            nj = nop - 4
+            ! relativistic occupations of the block configurations, per orbital
+            Allocate(occ(Ns, nbq))
+            occ = 0
+            Do aq = 1, nbq
+                cfa = blk_cfg(q0+aq)
+                Do ii = ni_conf(cfa), nf_conf(cfa)
+                    occ(nip(ii), aq) = occ(nip(ii), aq) + nq(ii)
+                End Do
+            End Do
+            Allocate(tg(4,Nst), ntgs(Nst), dnew(Ne), crow(Maxval(ndcs)))
+            Do sp = 1, 2
+                ! one-electron targets of every state: same n l, 2m+2 (sp = 1) or 2m (sp = 2)
+                ntgs = 0
+                Do sst = 1, Nst
+                    Do bst = 1, Nst
+                        If (sp == 1) Then
+                            If (pll(bst,sst) == 0.d0 .and. pls(bst,sst) == 0.d0) Cycle
+                        Else
+                            If (p0l(bst,sst) == 0.d0 .and. p0s(bst,sst) == 0.d0) Cycle
+                        End If
+                        If (ntgs(sst) == 4) Stop 'csf_composition: more than 4 one-electron targets'
+                        ntgs(sst) = ntgs(sst) + 1
+                        tg(ntgs(sst),sst) = bst
+                    End Do
+                End Do
+                fac = Merge(8.d0, 4.d0, sp == 1)
+                Do tq = 1, nbq
+                    tcf = blk_cfg(q0+tq)
+                    gq = gcf(q0+tq)
+                    ldg = gn(gq)
+                    nct = ndcs(nc_neq(tcf))
+                    If (sp == 1) Then
+                        Call conf_dets_m(tcf, Mj+2, dt)
+                    Else
+                        If (Allocated(dt)) Deallocate(dt)
+                        Allocate(dt, source=dl(q0+tq)%d)
+                    End If
+                    ndb = Size(dt, 2)
+                    If (ndb == 0) Cycle
+                    Call sort_dets(dt, prm)
+                    ! sources: configurations with CSFs within one electron move of tb
+                    Allocate(srcq(nbq), soff(nbq+1), coff(nbq))
+                    nsrc = 0
+                    totc = 0
+                    totg = 0
+                    Do aq = 1, nbq
+                        If (Sum(Abs(occ(:,aq) - occ(:,tq))) > 2) Cycle
+                        ncia = ndcs(nc_neq(blk_cfg(q0+aq)))
+                        If (ncia == 0) Cycle
+                        nsrc = nsrc + 1
+                        srcq(nsrc) = aq
+                        soff(nsrc) = totc
+                        totc = totc + ncia
+                        coff(nsrc) = -1
+                        If (gcf(q0+aq) == gq) Then
+                            coff(nsrc) = totg
+                            totg = totg + ncia
+                        End If
+                    End Do
+                    soff(nsrc+1) = totc
+                    If (nsrc == 0) Then
+                        Deallocate(srcq, soff, coff, prm)
+                        Cycle
+                    End If
+                    Call Cpu_time(tx0)
+                    Allocate(x(totc,ndb,2), xc(Max(totg,1),ndb,2), xj(Max(nct,1),ndb,Max(nj,1)))
+                    x = 0.d0
+                    xc = 0.d0
+                    xj = 0.d0
+                    Do isrc = 1, nsrc
+                        aq = srcq(isrc)
+                        cfa = blk_cfg(q0+aq)
+                        ndia = Ndc(cfa)
+                        ncia = ndcs(nc_neq(cfa))
+                        ingrp = coff(isrc) >= 0
+                        self = aq == tq
+                        Do nn_ = 1, ndia
+                            Do it = 1, ncia
+                                crow(it) = ccj_module(iplace_cj(nc_neq(cfa)) + nn_ + (it-1)*ndia)
+                            End Do
+                            Do p = 1, Ne
+                                sst = dl(q0+aq)%d(p,nn_)
+                                Do ntg = 1, ntgs(sst)
+                                    bst = tg(ntg,sst)
+                                    If (bst /= sst) Then
+                                        If (Any(dl(q0+aq)%d(:,nn_) == bst)) Cycle
+                                    End If
+                                    Call move_electron(dl(q0+aq)%d(:,nn_), p, bst, dnew, sg)
+                                    idx = find_det(dt, prm, dnew)
+                                    If (idx == 0) Cycle
+                                    If (sp == 1) Then
+                                        v(1) = pll(bst,sst)
+                                        v(2) = pls(bst,sst)
+                                    Else
+                                        v(1) = p0l(bst,sst)
+                                        v(2) = p0s(bst,sst)
+                                    End If
+                                    v(3) = v(1) + v(2)
+                                    Do op_ = 1, 2
+                                        If (v(op_) == 0.d0) Cycle
+                                        x(soff(isrc)+1:soff(isrc)+ncia, idx, op_) = &
+                                            x(soff(isrc)+1:soff(isrc)+ncia, idx, op_) + (sg*v(op_)) * crow(1:ncia)
+                                    End Do
+                                    Do op_ = 3, nop
+                                        val = v(otype(op_)) * wst(sst,op_) * wst(bst,op_)
+                                        If (val == 0.d0) Cycle
+                                        If (op_ <= 4) Then
+                                            If (ingrp) Then
+                                                xc(coff(isrc)+1:coff(isrc)+ncia, idx, op_-2) = &
+                                                    xc(coff(isrc)+1:coff(isrc)+ncia, idx, op_-2) + (sg*val) * crow(1:ncia)
+                                            Else
+                                                leakmax = Max(leakmax, Abs(val))
+                                            End If
+                                        Else
+                                            If (self) Then
+                                                xj(1:ncia, idx, op_-4) = xj(1:ncia, idx, op_-4) + (sg*val) * crow(1:ncia)
+                                            Else
+                                                leakmax = Max(leakmax, Abs(val))
+                                            End If
+                                        End If
+                                    End Do
+                                End Do
+                            End Do
+                        End Do
+                    End Do
+                    Call Cpu_time(tx1)
+                    tmv = tmv + (tx1 - tx0)
+                    ! L^2, S^2: all source pairs at once (X X^T of all sources, one DSYRK), scattered to the
+                    ! upper configuration blocks (srcq is ascending)
+                    Allocate(sq(totc,totc))
+                    Do op_ = 1, 2
+                        Call DSYRK('U', 'N', totc, ndb, fac, x(1,1,op_), totc, 0.d0, sq, totc)
+                        Call fill_lower(sq, totc)
+                        Do isrc = 1, nsrc
+                            ra = cfg_off(q0+srcq(isrc))
+                            ncia = ndcs(nc_neq(blk_cfg(q0+srcq(isrc))))
+                            Do jsrc = isrc, nsrc
+                                rc = cfg_off(q0+srcq(jsrc))
+                                ncic = ndcs(nc_neq(blk_cfg(q0+srcq(jsrc))))
+                                opf(ra+1:ra+ncia, rc+1:rc+ncic, op_) = opf(ra+1:ra+ncia, rc+1:rc+ncic, op_) + &
+                                    sq(soff(isrc)+1:soff(isrc)+ncia, soff(jsrc)+1:soff(jsrc)+ncic)
+                            End Do
+                            If (sp == 2 .and. nct > 0 .and. srcq(isrc) >= tq) Then
+                                ! linear term C_tb^T (O_z C_sa): rows of tb, columns of sa
+                                Call DGEMM('T', 'T', nct, ncia, ndb, 4.d0, ccj_module(iplace_cj(nc_neq(tcf))+1), &
+                                           ndb, x(soff(isrc)+1,1,op_), totc, 1.d0, &
+                                           opf(cfg_off(q0+tq)+1,ra+1,op_), nbk)
+                            End If
+                        End Do
+                    End Do
+                    ! L_c^2, S_c^2: source pairs of the group of tb (one DSYRK), into the group matrix
+                    Deallocate(sq)
+                    Allocate(sq(Max(totg,1),Max(totg,1)))
+                    Do op_ = 3, 4
+                        If (totg == 0) Exit
+                        Call DSYRK('U', 'N', totg, ndb, fac, xc(1,1,op_-2), totg, 0.d0, sq, totg)
+                        Call fill_lower(sq, totg)
+                        Do isrc = 1, nsrc
+                            If (coff(isrc) < 0) Cycle
+                            ra = cfg_off(q0+srcq(isrc)) - gs(gq)
+                            ncia = ndcs(nc_neq(blk_cfg(q0+srcq(isrc))))
+                            Do jsrc = isrc, nsrc
+                                If (coff(jsrc) < 0) Cycle
+                                rc = cfg_off(q0+srcq(jsrc)) - gs(gq)
+                                ncic = ndcs(nc_neq(blk_cfg(q0+srcq(jsrc))))
+                                Do jj = 1, ncic
+                                    Do ii = 1, ncia
+                                        opg(goff(gq)+ra+ii+(rc+jj-1)*ldg,op_) = opg(goff(gq)+ra+ii+(rc+jj-1)*ldg,op_) &
+                                            + sq(coff(isrc)+ii, coff(jsrc)+jj)
+                                    End Do
+                                End Do
+                            End Do
+                            If (sp == 2 .and. nct > 0 .and. srcq(isrc) >= tq) Then
+                                rt = cfg_off(q0+tq) - gs(gq)
+                                Call DGEMM('T', 'T', nct, ncia, ndb, 4.d0, ccj_module(iplace_cj(nc_neq(tcf))+1), &
+                                           ndb, xc(coff(isrc)+1,1,op_-2), totg, 1.d0, opg(goff(gq)+rt+1+ra*ldg,op_), ldg)
+                            End If
+                        End Do
+                    End Do
+                    ! J-type: tb only
+                    If (nct > 0) Then
+                        rt = cfg_off(q0+tq) - gs(gq)
+                        Do op_ = 5, nop
+                            Call DGEMM('N', 'T', nct, nct, ndb, fac, xj(1,1,op_-4), nct, xj(1,1,op_-4), nct, &
+                                       1.d0, opg(goff(gq)+rt+1+rt*ldg,op_), ldg)
+                            If (sp == 2) Call DGEMM('T', 'T', nct, nct, ndb, 4.d0, &
+                                ccj_module(iplace_cj(nc_neq(tcf))+1), ndb, xj(1,1,op_-4), nct, 1.d0, &
+                                opg(goff(gq)+rt+1+rt*ldg,op_), ldg)
+                        End Do
+                    End If
+                    Call Cpu_time(tx0)
+                    tmm = tmm + (tx0 - tx1)
+                    Deallocate(x, xc, xj, sq, srcq, soff, coff, prm)
+                End Do
+            End Do
+            If (Allocated(dt)) Deallocate(dt)
+            ! mirror the upper configuration blocks: L^2, S^2 over the block, L_c^2, S_c^2 in the groups
+            Do aq = 1, nbq
+                ncia = ndcs(nc_neq(blk_cfg(q0+aq)))
+                If (ncia == 0) Cycle
+                Do it = aq+1, nbq
+                    ncic = ndcs(nc_neq(blk_cfg(q0+it)))
+                    If (ncic == 0) Cycle
+                    ra = cfg_off(q0+aq)
+                    rc = cfg_off(q0+it)
+                    Do op_ = 1, 2
+                        opf(rc+1:rc+ncic, ra+1:ra+ncia, op_) = Transpose(opf(ra+1:ra+ncia, rc+1:rc+ncic, op_))
+                    End Do
+                    If (gcf(q0+aq) /= gcf(q0+it)) Cycle
+                    gq = gcf(q0+aq)
+                    ldg = gn(gq)
+                    ra = ra - gs(gq)
+                    rc = rc - gs(gq)
+                    Do op_ = 3, 4
+                        Do jj = 1, ncic
+                            Do ii = 1, ncia
+                                opg(goff(gq)+rc+jj+(ra+ii-1)*ldg,op_) = opg(goff(gq)+ra+ii+(rc+jj-1)*ldg,op_)
+                            End Do
+                        End Do
+                    End Do
+                End Do
+            End Do
+            Deallocate(occ, tg, ntgs, dnew, crow)
+        End Subroutine build_fast
+
+        Subroutine fill_lower(sq_, n_)
+            ! copy the upper triangle of sq_(1:n_,1:n_) to the lower one
+            Integer, Intent(In) :: n_
+            Real(dp), Intent(InOut) :: sq_(:,:)
+            Integer :: r_, c_
+            Do c_ = 1, n_
+                Do r_ = c_+1, n_
+                    sq_(r_,c_) = sq_(c_,r_)
+                End Do
+            End Do
+        End Subroutine fill_lower
+
+        Integer Function occ_of(iconf_, korb)
+            Integer, Intent(In) :: iconf_, korb
+            Integer :: r_
+            occ_of = 0
+            Do r_ = ni_conf(iconf_), nf_conf(iconf_)
+                If (nip(r_) == korb) occ_of = occ_of + nq(r_)
+            End Do
+        End Function occ_of
+
+        Subroutine move_electron(d, p, bnew, dn, sg)
+            ! dn = d with the state in position p replaced by bnew, sorted; sg = sign of a+_bnew a_d(p) |d>
+            Integer, Intent(In) :: d(:), p, bnew
+            Integer, Intent(Out) :: dn(:), sg
+            Integer :: r, w, nbetween, lo, hi
+            lo = Min(d(p), bnew)
+            hi = Max(d(p), bnew)
+            nbetween = 0
+            w = 0
+            Do r = 1, Ne
+                If (r == p) Cycle
+                If (d(r) > lo .and. d(r) < hi) nbetween = nbetween + 1
+                w = w + 1
+                dn(w) = d(r)
+            End Do
+            sg = 1 - 2*Mod(nbetween, 2)
+            ! insert bnew into the sorted list dn(1:Ne-1)
+            w = Ne - 1
+            Do While (w >= 1)
+                If (dn(w) < bnew) Exit
+                dn(w+1) = dn(w)
+                w = w - 1
+            End Do
+            dn(w+1) = bnew
+        End Subroutine move_electron
+
+        Subroutine sort_dets(d, pr)
+            ! pr = permutation that sorts the columns of d lexicographically (heapsort)
+            Integer, Intent(In) :: d(:,:)
+            Integer, Allocatable, Intent(InOut) :: pr(:)
+            Integer :: nd_, r, iend, tp
+            nd_ = Size(d, 2)
+            If (Allocated(pr)) Deallocate(pr)
+            Allocate(pr(nd_))
+            Do r = 1, nd_
+                pr(r) = r
+            End Do
+            Do r = nd_/2, 1, -1
+                Call sift_dets(d, pr, r, nd_)
+            End Do
+            Do iend = nd_, 2, -1
+                tp = pr(1)
+                pr(1) = pr(iend)
+                pr(iend) = tp
+                Call sift_dets(d, pr, 1, iend-1)
+            End Do
+        End Subroutine sort_dets
+
+        Subroutine sift_dets(d, pr, start, last)
+            Integer, Intent(In) :: d(:,:), start, last
+            Integer, Intent(InOut) :: pr(:)
+            Integer :: root, child, tp
+            root = start
+            Do While (2*root <= last)
+                child = 2*root
+                If (child < last) Then
+                    If (det_lt(d(:,pr(child)), d(:,pr(child+1)))) child = child + 1
+                End If
+                If (det_lt(d(:,pr(root)), d(:,pr(child)))) Then
+                    tp = pr(root)
+                    pr(root) = pr(child)
+                    pr(child) = tp
+                    root = child
+                Else
+                    Return
+                End If
+            End Do
+        End Subroutine sift_dets
+
+        Logical Function det_lt(d1, d2)
+            Integer, Intent(In) :: d1(:), d2(:)
+            Integer :: r
+            det_lt = .False.
+            Do r = 1, Size(d1)
+                If (d1(r) /= d2(r)) Then
+                    det_lt = d1(r) < d2(r)
+                    Return
+                End If
+            End Do
+        End Function det_lt
+
+        Integer Function find_det(d, pr, key)
+            ! column of d equal to key (binary search in the order pr), 0 if absent
+            Integer, Intent(In) :: d(:,:), pr(:), key(:)
+            Integer :: lo, hi, mid
+            find_det = 0
+            lo = 1
+            hi = Size(pr)
+            Do While (lo <= hi)
+                mid = (lo + hi)/2
+                If (All(d(:,pr(mid)) == key)) Then
+                    find_det = pr(mid)
+                    Return
+                End If
+                If (det_lt(d(:,pr(mid)), key)) Then
+                    lo = mid + 1
+                Else
+                    hi = mid - 1
+                End If
+            End Do
+        End Function find_det
+
+        Subroutine conf_dets_m(ic, m2, d)
+            ! all determinants of configuration ic with 2M = m2, electrons sorted (two passes of Ndet)
+            Integer, Intent(In) :: ic, m2
+            Integer, Allocatable, Intent(InOut) :: d(:,:)
+            Integer, Allocatable :: idet(:)
+            Integer :: nn_, pass, aa, bb, tq
+            Logical :: fin
+            Allocate(idet(Ne))
+            Do pass = 1, 2
+                nn_ = 0
+                fin = .True.
+                Call Ndet(ic, fin, idet)
+                Do While (.not. fin)
+                    If (M == m2) Then
+                        nn_ = nn_ + 1
+                        If (pass == 2) Then
+                            d(:,nn_) = idet
+                            Do aa = 2, Ne
+                                tq = d(aa,nn_)
+                                bb = aa - 1
+                                Do While (bb >= 1)
+                                    If (d(bb,nn_) <= tq) Exit
+                                    d(bb+1,nn_) = d(bb,nn_)
+                                    bb = bb - 1
+                                End Do
+                                d(bb+1,nn_) = tq
+                            End Do
+                        End If
+                    End If
+                    Call Ndet(ic, fin, idet)
+                End Do
+                If (pass == 1) Then
+                    If (Allocated(d)) Deallocate(d)
+                    Allocate(d(Ne,nn_))
+                End If
+            End Do
+            Deallocate(idet)
+        End Subroutine conf_dets_m
+
+        Subroutine conf_dets(ic, ndi, d)
+            ! determinants of configuration ic with M = Mj in the order of Det_List, electrons sorted
+            ! (copy of the routine in restore_det_order)
+            Integer, Intent(In) :: ic, ndi
+            Integer, Allocatable, Intent(InOut) :: d(:,:)
+            Integer, Allocatable :: idet(:)
+            Integer :: nn_, aa, bb, tq
+            Logical :: fin
+            If (Allocated(d)) Deallocate(d)
+            Allocate(d(Ne,ndi), idet(Ne))
+            nn_ = 0
+            fin = .True.
+            Call Ndet(ic, fin, idet)
+            Do While (.not. fin)
+                If (M == Mj) Then
+                    nn_ = nn_ + 1
+                    If (nn_ > ndi) Exit
+                    d(:,nn_) = idet
+                    Do aa = 2, Ne
+                        tq = d(aa,nn_)
+                        bb = aa - 1
+                        Do While (bb >= 1)
+                            If (d(bb,nn_) <= tq) Exit
+                            d(bb+1,nn_) = d(bb,nn_)
+                            bb = bb - 1
+                        End Do
+                        d(bb+1,nn_) = tq
+                    End Do
+                End If
+                Call Ndet(ic, fin, idet)
+            End Do
+            If (nn_ /= ndi) Write(*,'(4X,A,I0)') 'WARNING: csf_composition: determinant count differs for Iconf=', ic
+            Deallocate(idet)
+        End Subroutine conf_dets
+
+        Subroutine lsc_det(id1, id2, tt)
+            ! 4L^2, 4S^2, 4L_c^2, 4S_c^2 between two determinants (lsj_det of pconf with a shell mask)
+            Integer, Allocatable, Intent(InOut) :: id1(:), id2(:)
+            Real(dp), Intent(Out) :: tt(4)
+            Integer :: is, nf, i1, j1, i2, j2
+            tt = 0.d0
+            Call Rspq(id1, id2, is, nf, i1, j1, i2, j2)
+            If (nf > 2) Return
+            Call lsc_term(id1, is, nf, i1, j1, i2, j2, w1, tt(1), tt(2))
+            If (Any(wc(id1(1:Ne)) > 0.d0) .or. Any(wc(id2(1:Ne)) > 0.d0)) &
+                Call lsc_term(id1, is, nf, i1, j1, i2, j2, wc, tt(3), tt(4))
+        End Subroutine lsc_det
+
+        Subroutine lsc_term(id1, is, nf, i1, j1, i2, j2, wm, tl, ts)
+            ! formulas of lsj_det; electron (state) ia contributes with weight wm(ia) (0 or 1)
+            Integer, Intent(In) :: id1(:), is, nf, i1, j1, i2, j2
+            Real(dp), Intent(In) :: wm(:)
+            Real(dp), Intent(Out) :: tl, ts
+            Integer :: iq, jq, ia_, ib_, ic_, id_, la
+            Real(dp) :: w
+            tl = 0.d0
+            ts = 0.d0
+            If (nf == 0) Then
+                Do iq = 1, Ne
+                    ia_ = id1(iq)
+                    If (wm(ia_) == 0.d0) Cycle
+                    la = Ll(Nh(ia_))
+                    ts = ts + 0.75d0
+                    tl = tl + la*(la+1)
+                    Do jq = iq+1, Ne
+                        ib_ = id1(jq)
+                        If (wm(ib_) == 0.d0) Cycle
+                        ts = ts + 2*(p0s(ia_,ia_)*p0s(ib_,ib_) - p0s(ia_,ib_)**2)
+                        ts = ts - 2*(pls(ia_,ib_)**2 + pls(ib_,ia_)**2)
+                        tl = tl + 2*(p0l(ia_,ia_)*p0l(ib_,ib_) - p0l(ia_,ib_)**2)
+                        tl = tl - 2*(pll(ia_,ib_)**2 + pll(ib_,ia_)**2)
+                    End Do
+                End Do
+            Else If (nf == 1) Then
+                ia_ = i2
+                ib_ = j2
+                If (Nn(Nh(ia_)) == Nn(Nh(ib_)) .and. wm(ia_)*wm(ib_) /= 0.d0) Then
+                    Do iq = 1, Ne
+                        ic_ = id1(iq)
+                        If (ic_ == i2) Cycle
+                        If (wm(ic_) == 0.d0) Cycle
+                        ts = ts + 2*(p0s(ia_,ib_)*p0s(ic_,ic_) - p0s(ia_,ic_)*p0s(ib_,ic_))
+                        ts = ts - 2*(pls(ia_,ic_)*pls(ib_,ic_) + pls(ic_,ia_)*pls(ic_,ib_))
+                        tl = tl + 2*(p0l(ia_,ib_)*p0l(ic_,ic_) - p0l(ia_,ic_)*p0l(ib_,ic_))
+                        tl = tl - 2*(pll(ia_,ic_)*pll(ib_,ic_) + pll(ic_,ia_)*pll(ic_,ib_))
+                    End Do
+                    ts = ts*is
+                    tl = tl*is
+                End If
+            Else If (nf == 2) Then
+                ia_ = i1
+                ic_ = j1
+                ib_ = i2
+                id_ = j2
+                w = wm(ia_)*wm(ib_)*wm(ic_)*wm(id_)
+                If (w /= 0.d0 .and. ((Nn(Nh(ia_)) == Nn(Nh(ic_)) .and. Nn(Nh(ib_)) == Nn(Nh(id_))) .or. &
+                    (Nn(Nh(ia_)) == Nn(Nh(id_)) .and. Nn(Nh(ib_)) == Nn(Nh(ic_))))) Then
+                    ts = 2*(p0s(ia_,ic_)*p0s(id_,ib_) - p0s(ia_,id_)*p0s(ic_,ib_))
+                    ts = ts + 2*(pls(ia_,ic_)*pls(id_,ib_) + pls(ic_,ia_)*pls(ib_,id_) - &
+                         pls(ia_,id_)*pls(ic_,ib_) - pls(id_,ia_)*pls(ib_,ic_))
+                    tl = 2*(p0l(ia_,ic_)*p0l(id_,ib_) - p0l(ia_,id_)*p0l(ic_,ib_))
+                    tl = tl + 2*(pll(ia_,ic_)*pll(id_,ib_) + pll(ic_,ia_)*pll(ib_,id_) - &
+                         pll(ia_,id_)*pll(ic_,ib_) - pll(id_,ia_)*pll(ib_,ic_))
+                    ts = ts*is
+                    tl = tl*is
+                End If
+            End If
+            ts = ts*4
+            tl = tl*4
+        End Subroutine lsc_term
+
+    End Subroutine csf_composition
+
+    Real(dp) Function lsc_one(iop, ia, ib)
+        ! one-electron matrix elements <ia|o|ib> between relativistic one-electron states, copied from the
+        ! pconf functions plus_l (iop=1), p0_l (2), plus_s (3), p0_s (4) used by lsj; the radial overlap
+        ! of the two j of one n l is taken as 1
+        Implicit None
+        Integer, Intent(In) :: iop, ia, ib
+        Integer :: na, nb, ja, jb, la, lb, msa, msb, mja, mjb, mla, mlb
+        Real(dp) :: t, ta, tb
+
+        t = 0.d0
+        lsc_one = 0.d0
+        If (iop == 1 .or. iop == 3) Then
+            If (Jz(ia) /= Jz(ib)+2) Return
+        Else
+            If (Jz(ia) /= Jz(ib)) Return
+        End If
+        na = Nh(ia)
+        nb = Nh(ib)
+        If (Nn(na) /= Nn(nb) .or. Ll(na) /= Ll(nb)) Return
+        ja = Jj(na)
+        jb = Jj(nb)
+        la = Ll(na)
+        lb = Ll(nb)
+        mja = Jz(ia)
+        mjb = Jz(ib)
+        Select Case (iop)
+        Case (1)        ! plus_l
+            Do msa = -1, 1, 2
+                msb = msa
+                mla = (mja-msa)/2
+                mlb = (mjb-msb)/2
+                If (Abs(mla) > la .or. Abs(mlb) > lb) Cycle
+                Call cg_pair(msa, ta, tb)
+                t = t - Sqrt(0.5d0*(lb*(lb+1.d0)-mlb*(mlb+1.d0)))*ta*tb
+            End Do
+        Case (2)        ! p0_l
+            Do msa = -1, 1, 2
+                mla = (mja-msa)/2
+                If (Abs(mla) > la) Cycle
+                Call cg_pair(msa, ta, tb)
+                t = t + mla*(ta*tb)
+            End Do
+        Case (3)        ! plus_s
+            msa = 1
+            mla = (mja-msa)/2
+            If (Abs(mla) > la) Return
+            ta = 0.d0
+            If (ja == 2*la+1) ta =  Sqrt((ja+mja)/(2.d0*ja))
+            If (ja == 2*la-1) ta = -Sqrt((ja-mja+2.d0)/(2.d0*ja+4.d0))
+            tb = 0.d0
+            If (jb == 2*lb+1) tb = Sqrt((jb-mjb)/(2.d0*jb))
+            If (jb == 2*lb-1) tb = Sqrt((jb+mjb+2.d0)/(2.d0*jb+4.d0))
+            t = -Sqrt(0.5d0)*ta*tb
+        Case (4)        ! p0_s
+            Do msa = -1, 1, 2
+                mla = (mja-msa)/2
+                If (Abs(mla) > la) Cycle
+                Call cg_pair(msa, ta, tb)
+                t = t + 0.5d0*msa*(ta*tb)
+            End Do
+        End Select
+        lsc_one = t
+
+    Contains
+
+        Subroutine cg_pair(ms, xa, xb)
+            ! <l m_l 1/2 m_s|j m_j> of states ia and ib for spin projection ms (units of 1/2)
+            Integer, Intent(In) :: ms
+            Real(dp), Intent(Out) :: xa, xb
+            xa = 0.d0
+            xb = 0.d0
+            If (ms == 1) Then
+                If (ja == 2*la+1) xa =  Sqrt((ja+mja)/(2.d0*ja))
+                If (ja == 2*la-1) xa = -Sqrt((ja-mja+2.d0)/(2.d0*ja+4.d0))
+                If (jb == 2*lb+1) xb =  Sqrt((jb+mjb)/(2.d0*jb))
+                If (jb == 2*lb-1) xb = -Sqrt((jb-mjb+2.d0)/(2.d0*jb+4.d0))
+            Else
+                If (ja == 2*la+1) xa = Sqrt((ja-mja)/(2.d0*ja))
+                If (ja == 2*la-1) xa = Sqrt((ja+mja+2.d0)/(2.d0*ja+4.d0))
+                If (jb == 2*lb+1) xb = Sqrt((jb-mjb)/(2.d0*jb))
+                If (jb == 2*lb-1) xb = Sqrt((jb+mjb+2.d0)/(2.d0*jb+4.d0))
+            End If
+        End Subroutine cg_pair
+
+    End Function lsc_one
 
     Subroutine build_j2(n1, n2, ndi, idet1, idet2, zz)
         Implicit None
