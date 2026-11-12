@@ -3139,7 +3139,6 @@ Contains
         Real(dp), Parameter   :: hthr(nhthr) = [1.d-14, 1.d-12, 1.d-10, 1.d-8, 1.d-6, 1.d-5, 1.d-4, 1.d-3]
         Integer(Kind=int64)   :: hcount(nhthr), ihval, nkeep, nkeep_tot
         Integer :: ihthr, envStat
-        Real(dp) :: hdrop
         Character(Len=32) :: envStr
         Type(MPI_STATUS) :: status
         Integer, Allocatable, Dimension(:) :: idet1, idet2
@@ -3199,16 +3198,13 @@ Contains
 
         ! Stored elements with |H| <= hdrop are dropped, diagonal elements excepted. Positions of whole
         ! interacting blocks are generated, so many values are exact or rounding-level zeros (most of them
-        ! for kCSF=3). hdrop is read from CONF_HDROP (default 1e-12; 0 drops exact zeros only; a negative
-        ! value keeps every element, as before).
-        hdrop = 1.d-12
-        Call Get_Environment_Variable('CONF_HDROP', envStr, status=envStat)
-        If (envStat == 0 .and. Len_Trim(envStr) > 0) Then
-            Read(envStr, *, iostat=envStat) hdrop
-            If (envStat /= 0) Then
-                If (mype == 0) Write(*,'(A)') ' WARNING: CONF_HDROP="'//Trim(envStr)//'" not a number; using 1e-12'
-                hdrop = 1.d-12
-            End If
+        ! for kCSF=3). hdrop = Drop of CONF.INP (params; read on the master, broadcast with Nemu;
+        ! default 1e-12; 0 drops exact zeros only; a negative value keeps every element, as before).
+        ! The environment variable CONF_HDROP of earlier versions of this branch is no longer read.
+        If (mype == 0) Then
+            Call Get_Environment_Variable('CONF_HDROP', envStr, status=envStat)
+            If (envStat == 0 .and. Len_Trim(envStr) > 0) Write(*,'(A)') ' WARNING: CONF_HDROP="'// &
+                Trim(envStr)//'" is ignored; set Drop= in the CONF.INP header instead'
         End If
         if (Ksig.EQ.2) then
            iscr=0
@@ -3457,8 +3453,8 @@ Contains
                 Write( 6,'(4X,"NumH kept (|H| > ",ES8.1," or diagonal) = ",A)') hdrop, Trim(AdjustL(counterStr))
                 Write(11,'(4X,"NumH kept (|H| > ",ES8.1," or diagonal) = ",A)') hdrop, Trim(AdjustL(counterStr))
             Else
-                Write( 6,'(4X,"NumH kept (all stored, CONF_HDROP < 0) = ",A)') Trim(AdjustL(counterStr))
-                Write(11,'(4X,"NumH kept (all stored, CONF_HDROP < 0) = ",A)') Trim(AdjustL(counterStr))
+                Write( 6,'(4X,"NumH kept (all stored, Drop < 0) = ",A)') Trim(AdjustL(counterStr))
+                Write(11,'(4X,"NumH kept (all stored, Drop < 0) = ",A)') Trim(AdjustL(counterStr))
             End If
         End If
 

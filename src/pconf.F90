@@ -200,7 +200,7 @@ Program pconf
             Do n=1,Nemu
                 Ndemu=Ndemu+Ndc(n)
             End Do
-            strfmt = '(4x,"(!) Regime Emu: Nemu =",I5,2X"Ndemu =",I11)'
+            strfmt = '(4x,"(!) Regime Emu: Nemu =",I7,2X"Ndemu =",I11)'
             Write( 6,strfmt) Nemu,Ndemu
             Write(11,strfmt) Nemu,Ndemu
         End If
@@ -987,6 +987,7 @@ Contains
         Call MPI_Bcast(nrd, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, mpierr)
         Call MPI_Bcast(Nc, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, mpierr)
         Call MPI_Bcast(Nemu, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, mpierr)
+        Call MPI_Bcast(Hdrop, 1, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, mpierr)
         Call MPI_Bcast(Ndemu, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, mpierr)
         Call MPI_Bcast(Nd, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, mpierr)
         Call MPI_Bcast(Ne, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, mpierr)
@@ -3472,20 +3473,20 @@ Contains
 
         If (kCSF > 0) Then
             strfmt = '(" Energy levels for ",16A1," (Nc=",I7," Nd=",I9," nbas=", &
-                        I9," Nemu=",I5,")",/" Interaction: ",A7,"; Effective integrals: ",A3, &
+                        I9," Nemu=",I7,")",/" Interaction: ",A7,"; Effective integrals: ",A3, &
                         "; Symmetry: ",A3,/"  N",9X,"JTOT",12X,"EV",15X,"ET",8X,"DEL(CM**-1)")'
             Write( 6,strfmt) name,Nc,Nd,nbas,Nemu,stint(kbrt+1),stpt(ksig+1),stsym(k)
             Write(11,strfmt) name,Nc,Nd,nbas,Nemu,stint(kbrt+1),stpt(ksig+1),stsym(k)
         Else If (Ksig*Kdsig == 0) Then
             ! Pure CI: print Nc, Nd, Gj
-            strfmt = '(4X,"Energy levels (",A7," Nc=",I7," Nd=",I9," Nemu=",I5,"); Gj =",F7.4, &
+            strfmt = '(4X,"Energy levels (",A7," Nc=",I7," Nd=",I9," Nemu=",I7,"); Gj =",F7.4, &
                         /4X,"N",6X,"JTOT",12X,"EV",16X,"ET",9X,"DEL(CM**-1)")'
             Write( 6,strfmt) stecp(ist),Nc,Nd,Nemu,Gj
             Write(11,strfmt) stecp(ist),Nc,Nd,Nemu,Gj
         Else
             ! CI+all-order/CI+MBPT: print E_0, Kexn, Nc, Nd, Gj
             strfmt = '(4X,"Energy levels ",A7,", Sigma(E =",F10.4,") extrapolation var.", &
-                    I2,/4X,"(Nc=",I7," Nd=",I9," Nemu=",I5,"); Gj =",F7.4,/4X,"N",6X,"JTOT",12X, &
+                    I2,/4X,"(Nc=",I7," Nd=",I9," Nemu=",I7,"); Gj =",F7.4,/4X,"N",6X,"JTOT",12X, &
                     "EV",16X,"ET",9X,"DEL(CM**-1)")'
             Write( 6,strfmt) stecp(ist),E_0,Kexn,Nc,Nd,Nemu,Gj
             Write(11,strfmt) stecp(ist),E_0,Kexn,Nc,Nd,Nemu,Gj

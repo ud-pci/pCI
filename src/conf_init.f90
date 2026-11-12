@@ -106,6 +106,10 @@ Module conf_init
                 Case('NEMU')
                     Read(val, *) Nemu
                     Call PrintParamI(key, Nemu)
+                Case('DROP')
+                    Read(val, *) Hdrop
+                    Write( *,'(A5,ES9.1)') adjustr(key) // '=', Hdrop
+                    Write(11,'(A5,ES9.1)') adjustr(key) // '=', Hdrop
                 Case('CUT0')
                     Read(val, *) Cut0
                     Call PrintParamR(key, Cut0, '(A5,F8.5)')
@@ -239,7 +243,8 @@ Module conf_init
         Ncpt = 0
         Gnuc = 1.d0
         Qnuc = 1.d0
-        Nemu = 100000
+        Nemu = Huge(1)
+        Hdrop = 1.d-12
 
         Open(unit=10,file='CONF.INP',status='OLD')
         Read(10,'(1X,16A1)') name
