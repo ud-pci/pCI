@@ -37,6 +37,9 @@ Module csf
     End Type
     Type(t_class_lab), Allocatable :: class_lab(:)
     Integer                        :: csf_ntop = 0
+    ! kCSF=3: effective L, S of the levels from csf_composition (master; comp_ls(1:2,lev)), used by pconf
+    ! in place of lsj when it holds all Nlv levels. Not allocated if the composition did not run.
+    Real(dp), Allocatable, Public  :: comp_ls(:,:)
 
     ! Spectator prescreen of compute_zzc_block (spectator_prepare): Zobrist keys of the one-electron states,
     ! shell capacities, shell occupations of the two configurations, the sorted key table of the column
@@ -1180,17 +1183,18 @@ Contains
         Write(iu,'(1X,A)') '  has several states of this J, and a, b, ... if several of this J and v;'
         Write(iu,'(1X,A)') '  [X_k] = J of subshells 1..k, from the second open subshell on;'
         Write(iu,'(1X,A)') '  closed subshells carry no labels. conf = configuration number in'
-        Write(iu,'(1X,A)') '  CONF.INP, csf = CSF number within it.'
+        Write(iu,'(1X,A)') '  CONF.INP, csf = CSF number within it. # = rank by |coef|.'
         Write(iu,'(1X,79("="))')
-        Write(iu,'(1X,A3,A5,A8,A5,A10,A9,2X,A)') 'N', 'J', 'conf', 'csf', 'coef', 'weight', 'CSF'
-        Write(iu,'(1X,79("-"))')
-        strfmt = '(1X,I3,F5.1,I8,I5,F10.6,F9.6,2X)'
+        Write(iu,'(1X,A4,A8,A5,A10,A9,2X,A)') '#', 'conf', 'csf', 'coef', 'weight', 'CSF'
+        strfmt = '(1X,I4,I8,I5,F10.6,F9.6,2X)'
         jmax = Min(Nlv, ncsf)
         nlev = 0
         Do j = 1, jmax
             Read(17,iostat=ios) ek, xj, idum, (ccs(i),i=1,ncsf)
             If (ios /= 0) Exit
             nlev = j
+            Write(iu,'(1X,79("-"))')
+            Write(iu,'(1X,A,I0)') 'level ', j
             ! the ntop coefficients of largest magnitude, in decreasing order
             m = 0
             Do k = 1, ncsf
@@ -1222,10 +1226,9 @@ Contains
                 End Do
                 iconf = ilo
                 Call csf_designation(iconf, k-mdcs(iconf), str)
-                Write(pre,strfmt) j, xj, iconf, k-mdcs(iconf), ccs(k), ccs(k)**2
-                Call write_wrapped(iu, pre(1:43), Trim(str))
+                Write(pre,strfmt) i, iconf, k-mdcs(iconf), ccs(k), ccs(k)**2
+                Call write_wrapped(iu, pre(1:39), Trim(str))
             End Do
-            If (j < jmax) Write(iu,'(1X,79("-"))')
         End Do
         Write(iu,'(1X,79("="))')
         Close(unit=iu)
@@ -1335,6 +1338,7 @@ Contains
         Logical :: same
         Character(Len=lstr), Allocatable :: stop_(:,:,:)
         Character(Len=lstr) :: str
+        Character(Len=16) :: tstr
         Type :: t_dl
             Integer, Allocatable :: d(:,:)
         End Type
@@ -1866,6 +1870,14 @@ Contains
             Deallocate(red, red2, wall, sall)
         End If
 
+        ! L, S of the levels for FINAL.RES (pconf skips lsj when they are there for all levels)
+        If (mype == 0) Then
+            If (Allocated(comp_ls)) Deallocate(comp_ls)
+            Allocate(comp_ls(2,nlev))
+            comp_ls(1,:) = 0.5d0*(Sqrt(xl(1:nlev)+1.d0)-1.d0)
+            comp_ls(2,:) = 0.5d0*(Sqrt(xs(1:nlev)+1.d0)-1.d0)
+        End If
+
         If (mype == 0) Then
         ! output, appended to CSF.RES
         Open(newunit=iu,file='CSF.RES',status='UNKNOWN',position='APPEND',action='WRITE',iostat=ios)
@@ -1879,8 +1891,8 @@ Contains
             Write(iu,'(1X,A)') 'LS   : total L and S, with the LS term of the core shell in parentheses'
             Write(iu,'(1X,A)') 'J1j  : the core LS coupled to its J_c; the other subshells in orbital'
             Write(iu,'(1X,A)') '       order, (J_k) and [J of all subshells up to k] as above'
-            Write(iu,'(1X,A)') 'J1j/c: J1j weights summed over the core term (L_c S_c J_c) at fixed'
-            Write(iu,'(1X,A)') '       labels of the other subshells'
+            Write(iu,'(1X,A)') 'J1j/c: J1j weights summed over the core term L_c S_c J_c (J_c too);'
+            Write(iu,'(1X,A)') '       the other subshells keep their labels, (J_k) and [..]'
             ! examples from this run: the leading LS and J1j terms of level 1
             If (wtop(1,1,1) >= 0.d0) Call write_wrapped(iu, ' e.g. LS : ', Trim(stop_(1,1,1)))
             If (wtop(1,1,2) >= 0.d0) Call write_wrapped(iu, ' e.g. J1j: ', Trim(stop_(1,1,2)))
@@ -1889,25 +1901,37 @@ Contains
             Write(iu,'(1X,A)') 'largest purity is marked "->". L, S = effective values from <L^2>,'
             Write(iu,'(1X,A)') '<S^2>, as in FINAL.RES. Same radial approximation as lsj (KLSJ=1):'
             Write(iu,'(1X,A)') 'equal radial functions for j = l -+ 1/2. CONF_CSF_COMP=0: no composition.'
+            Write(iu,'(1X,A)') '# = rank of the term within its scheme. The term after L, S in the level'
+            Write(iu,'(1X,A)') 'line is that of FINAL.RES: L and S rounded, 2S+1 odd for integer J and'
+            Write(iu,'(1X,A)') 'even for half-integer J.'
             Write(iu,'(1X,79("="))')
-            Write(iu,'(1X,A3,A5,2X,A5,A9,2X,A)') 'N', 'J', 'basis', 'weight', 'term'
+            Write(iu,'(1X,A5,A3,A10,2X,A)') 'basis', '#', 'weight', 'term'
             Do j = 1, nlev
                 Write(iu,'(1X,79("-"))')
+                t(1) = 0.5d0*(Sqrt(xl(j)+1.d0)-1.d0)
+                t(2) = 0.5d0*(Sqrt(xs(j)+1.d0)-1.d0)
+                ! LS term from the rounded L, S, as pconf's term() for FINAL.RES: 2S of the parity of 2J
+                If (Mod(mj,2) == 0) Then
+                    i = 2*Nint(t(2))
+                Else
+                    i = 2*Max(0, Nint(t(2)-0.5d0)) + 1
+                End If
+                Write(iu,'(1X,A,I0,A,F10.6,A,F10.6,3X,A)') 'level ', j, '   L =', t(1), '   S =', t(2), &
+                    Trim(term_str(2*Nint(t(1)), i, mj))
                 Do a = 1, 3
                     Do i = 1, ntop
                         If (wtop(i,j,a) < 0.d0) Exit
-                        Write(str,'(1X,I3,F5.1,2X,A5,F9.6,2X)') j, 0.5d0*mj, sname(a), wtop(i,j,a)
-                        Call write_wrapped(iu, str(1:27), Trim(stop_(i,j,a)))
+                        ! the scheme name only on its first row
+                        Write(str,'(1X,A5,I3,F10.6,2X)') Merge(sname(a), '     ', i == 1), i, wtop(i,j,a)
+                        Call write_wrapped(iu, str(1:21), Trim(stop_(i,j,a)))
                     End Do
                 End Do
                 t(1) = jjp(j)
                 t(2) = Max(wtop(1,j,2),0.d0)
                 t(3) = Max(wtop(1,j,1),0.d0)
                 i = Maxloc(t(1:3), 1)
-                Write(iu,'(1X,I3,A,F7.4,A,F7.4,A,F7.4,3X,A)') j, '  purity: jj', t(1), '   J1j', t(2), &
+                Write(iu,'(1X,A,F7.4,A,F7.4,A,F7.4,3X,A)') 'purity: jj', t(1), '   J1j', t(2), &
                     '   LS', t(3), '-> '//Trim(Merge('jj ', Merge('J1j', 'LS ', i == 2), i == 1))
-                Write(iu,'(1X,I3,A,F10.6,A,F10.6)') j, '  L =', 0.5d0*(Sqrt(xl(j)+1.d0)-1.d0), &
-                    '   S =', 0.5d0*(Sqrt(xs(j)+1.d0)-1.d0)
             End Do
             Write(iu,'(1X,79("="))')
             Write(iu,'(1X,A,I0,A,I0,A)') 'blocks (nonrelativistic configurations): ', nblk, ', largest ', &
@@ -1918,9 +1942,12 @@ Contains
                 ',  J1j ', Maxval(Abs(wsum2(1:nlev)-1.d0))
             Close(iu)
         End If
-        Write(*,'(4X,A,I0,A,I0,A,I0,A,ES9.2,A,F9.1,A)') 'kCSF=3: LS/J1j composition of ', nlev, &
-            ' levels written to CSF.RES (', nblk, ' blocks on ', Merge(npes, 1, par), ' ranks, max |eig - int| = ', &
-            devmax, ', ', tend-tstart, ' s on the slowest rank)'
+        ! two lines of < 80 characters; numbers without padding
+        Write(*,'(4X,A,I0,A)') 'kCSF=3: LS/J1j composition of ', nlev, ' levels written to CSF.RES'
+        Write(str,'(ES9.2)') devmax
+        Write(tstr,'(F12.1)') tend-tstart
+        Write(*,'(4X,A,I0,A,I0,A)') '        ', nblk, ' blocks on ', Merge(npes, 1, par), &
+            ' ranks, max |eig-int| = '//Trim(Adjustl(str))//', slowest rank '//Trim(Adjustl(tstr))//' s'
         If (devmax > 1.d-6 .or. leakmax > 1.d-6) Write(*,'(4X,A,2ES10.2)') &
             'WARNING: csf_composition: non-integer L^2/S^2 eigenvalues or J1j leakage:', devmax, leakmax
         End If
