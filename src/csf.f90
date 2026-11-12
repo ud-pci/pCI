@@ -57,8 +57,10 @@ Contains
         Implicit None
 
         Integer :: mype, npes, ierr
-        Integer :: nconf, ncsf, nccj, max_ndcs
+        Integer :: nconf, ncsf, max_ndcs
+        Integer(Kind=int64) :: nccj
         Integer :: iconf_neq, iconf, ndi, ncsfi, ic1, i1, i2, j, nd_m, nd_m1
+        Integer(Kind=int64) :: k1, k2, nblk_max
         Integer :: jp
         Logical :: progress
         Integer :: an_id, nnd, num_done, sender, iconf_neq_task, iconf_neq_rcvd, ncsfi_rcvd, ndi_rcvd
@@ -145,9 +147,22 @@ Contains
             ndcs(1:nconf_neq) = ncsf_exp(1:nconf_neq)
             iplace_cj(1) = 0
             Do iconf_neq = 2, nconf_neq
-                iplace_cj(iconf_neq) = iplace_cj(iconf_neq-1) + ndcs(iconf_neq-1)*ndc_neq(iconf_neq-1)
+                iplace_cj(iconf_neq) = iplace_cj(iconf_neq-1) + Int(ndcs(iconf_neq-1), int64)*ndc_neq(iconf_neq-1)
             End Do
-            nccj = iplace_cj(nconf_neq) + ndcs(nconf_neq)*ndc_neq(nconf_neq)
+            nccj = iplace_cj(nconf_neq) + Int(ndcs(nconf_neq), int64)*ndc_neq(nconf_neq)
+            ! one class goes in a single MPI message, whose count is a default Integer
+            nblk_max = MaxVal(Int(ndcs(1:nconf_neq), int64)*ndc_neq(1:nconf_neq))
+            If (mype == 0) Then
+                Call FormattedMemSize(nccj*8_int64, memStr)
+                Write(strfmt,'(A,I0,A,I0,A)') 'jbasis: CSF coefficients nccj = ', nccj, ' ('//Trim(memStr)// &
+                    '), largest class ', nblk_max
+                Write( *,'(4X,A)') Trim(strfmt)
+                Write(11,'(4X,A)') Trim(strfmt)
+                If (nblk_max > Int(Huge(1), int64)) Then
+                    Write(*,'(4X,A)') 'ERROR: jbasis: a class has more than 2**31-1 CSF coefficients'
+                    Call MPI_ABORT(MPI_COMM_WORLD, 1, ierr)
+                End If
+            End If
             If (nccj > 0) Call ccj_allocate(nccj, mype)
         End If
 
@@ -274,12 +289,17 @@ Contains
                             Call MPI_ABORT(MPI_COMM_WORLD, 1, ierr)
                         End If
                         If (ncsfi_rcvd > 0) Then
-                            i1 = iplace_cj(iconf_neq_rcvd) + 1
-                            Call MPI_RECV(ccj_module(i1:i1+ndi_rcvd*ncsfi_rcvd-1), ndi_rcvd * ncsfi_rcvd, &
+                            k1 = iplace_cj(iconf_neq_rcvd) + 1
+                            Call MPI_RECV(ccj_module(k1:k1+ndi_rcvd*ncsfi_rcvd-1), ndi_rcvd * ncsfi_rcvd, &
                                           MPI_DOUBLE_PRECISION, sender, data_tag, MPI_COMM_WORLD, status, ierr)
                         End If
                     Else
                         ndcs(iconf_neq_rcvd) = ncsfi_rcvd
+                        If (Int(ndi_rcvd, int64)*ncsfi_rcvd > Int(Huge(1), int64)) Then
+                            Write(*,'(4X,A,I0,A)') 'ERROR: jbasis: class ', iconf_neq_rcvd, &
+                                ' has more than 2**31-1 CSF coefficients'
+                            Call MPI_ABORT(MPI_COMM_WORLD, 1, ierr)
+                        End If
                         If (ncsfi_rcvd > 0) Then
                             Allocate(eigvec_bufs(iconf_neq_rcvd)%data(ndi_rcvd * ncsfi_rcvd))
                             Call MPI_RECV(eigvec_bufs(iconf_neq_rcvd)%data, ndi_rcvd * ncsfi_rcvd, &
@@ -333,7 +353,7 @@ Contains
 
         nccj = 0
         Do iconf_neq = 1, nconf_neq
-            nccj = nccj + ndcs(iconf_neq) * ndc_neq(iconf_neq)
+            nccj = nccj + Int(ndcs(iconf_neq), int64) * ndc_neq(iconf_neq)
         End Do
 
         ! All ranks: allocate ccj_module (shared window per node, or a private copy per rank);
@@ -363,7 +383,7 @@ Contains
         iplace_cj(1) = 0
         Do iconf_neq = 2, nconf_neq
             ic1 = iconf_neq-1
-            iplace_cj(iconf_neq) = iplace_cj(ic1) + ndcs(ic1)*ndc_neq(ic1)
+            iplace_cj(iconf_neq) = iplace_cj(ic1) + Int(ndcs(ic1), int64)*ndc_neq(ic1)
         End Do
 
         ! kCSF=1: master assembles ccj_module from eigvec_bufs; then ccj_module is copied to all nodes/ranks
@@ -372,9 +392,9 @@ Contains
                 ncsfi = ndcs(iconf_neq)
                 If (ncsfi > 0) Then
                     ndi = ndc_neq(iconf_neq)
-                    i1 = iplace_cj(iconf_neq) + 1
-                    i2 = i1 + ndi*ncsfi - 1
-                    ccj_module(i1:i2) = eigvec_bufs(iconf_neq)%data
+                    k1 = iplace_cj(iconf_neq) + 1
+                    k2 = k1 + ndi*ncsfi - 1
+                    ccj_module(k1:k2) = eigvec_bufs(iconf_neq)%data
                 End If
             End Do
             Do iconf_neq = 1, nconf_neq
@@ -3126,7 +3146,8 @@ Contains
         Implicit None
 
         Integer :: mype, npes, mpierr
-        Integer :: nconf, ncsf, nccj, max_ndcs
+        Integer :: nconf, ncsf, max_ndcs
+        Integer(Kind=int64) :: nccj
         Integer :: iconf, iconf_neq, nci, ndi, jconf, jconf_neq, ncj, ndj, idf
         Integer(Kind=int64) :: numzero
         Integer :: n, k, jc, jc2, ic
@@ -3744,7 +3765,8 @@ Contains
         Real(dp), Intent(Out)   :: zzc(:,:)
         Real(dp), Intent(InOut) :: buf(:)
         Integer, Allocatable, Intent(InOut) :: idet1(:), idet2(:)
-        Integer  :: n1, n2, k1, k2, n, k, id, jd, ic, jc, iccj, jccj, ip, npart
+        Integer  :: n1, n2, k1, k2, n, k, id, jd, ic, jc, ip, npart
+        Integer(Kind=int64) :: iccj, jccj
         Logical  :: grouped, any_h
         Real(dp) :: hij
 
@@ -4190,9 +4212,11 @@ Contains
     Subroutine unsym(ncsf,nconf,nccj)
         Implicit None
 
-        Integer :: ncsf, nconf, nccj
+        Integer :: ncsf, nconf
+        Integer(Kind=int64) :: nccj
 
-        Integer :: jmax, j, idum, i, iconf_neq, nci, ndi, n1, n2, k, n, ic, iccj, iconf, id
+        Integer :: jmax, j, idum, i, iconf_neq, nci, ndi, n1, n2, k, n, ic, iconf, id
+        Integer(Kind=int64) :: iccj
         Real(dp), Allocatable, Dimension(:) :: ccs, cc
 
         allocate(ccs(ncsf))
@@ -4239,7 +4263,8 @@ Contains
         Use, Intrinsic :: iso_c_binding, Only : c_ptr, c_f_pointer
         Use env_var, Only : GetEnvLogical
         Implicit None
-        Integer, Intent(In) :: nccj, mype
+        Integer(Kind=int64), Intent(In) :: nccj
+        Integer, Intent(In) :: mype
         Integer :: node_rank, node_size, disp_unit, ierr
         Integer(Kind=MPI_ADDRESS_KIND) :: wsize
         Integer(Kind=int64) :: share
@@ -4276,7 +4301,8 @@ Contains
         Use mpi_f08
         Use mpi_utils, Only : BroadcastD_dp
         Implicit None
-        Integer, Intent(In) :: nccj, mype
+        Integer(Kind=int64), Intent(In) :: nccj
+        Integer, Intent(In) :: mype
         Integer :: node_rank, color, ierr
         Type(MPI_Comm) :: leader_comm
 

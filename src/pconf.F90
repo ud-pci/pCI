@@ -72,7 +72,8 @@ Program pconf
 #endif
 
     Integer   :: n, i, ierr, mype, npes, mpierr, threadLevel
-    Integer :: ncsf, nccj, max_ndcs, nbas
+    Integer :: ncsf, max_ndcs, nbas
+    Integer(kind=int64) :: nccj   ! number of CSF coefficients (kCSF>0), can exceed 2**31-1
     Integer(kind=int64) :: start_time, mem_int, mem_bit
     Character(Len=255)  :: strfmt
     Character(Len=16)   :: timeStr, memStr1, memStr2
