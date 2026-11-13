@@ -1138,6 +1138,26 @@ Contains
 
     End Subroutine couple_csf
 
+    Integer(Kind=int64) Function rss_bytes()
+        ! resident size of this process (VmRSS of /proc/self/status), 0 if it cannot be read
+        Integer :: iu, ios
+        Integer(Kind=int64) :: kb
+        Character(Len=256) :: line
+        rss_bytes = 0_int64
+        Open(newunit=iu, file='/proc/self/status', status='OLD', action='READ', iostat=ios)
+        If (ios /= 0) Return
+        Do
+            Read(iu,'(A)',iostat=ios) line
+            If (ios /= 0) Exit
+            If (line(1:6) == 'VmRSS:') Then
+                Read(line(7:),*,iostat=ios) kb
+                If (ios == 0) rss_bytes = kb * 1024_int64
+                Exit
+            End If
+        End Do
+        Close(iu)
+    End Function rss_bytes
+
     Integer Function count_dets(iconf, m2)
         ! Number of determinants of configuration iconf with 2M = m2: coefficient of t**m2 in
         ! prod_k e_{q_k}(t**(-2j_k), t**(-2j_k+2), ..., t**(2j_k)), e_q = elementary symmetric polynomial
@@ -1468,10 +1488,20 @@ Contains
         ! loaded rank); the master gathers the results and writes CSF.RES. The workers need ccj_module,
         ! so with CONF_CCJ_SHARED=0 (private copies, freed on the workers after FormH) the master does
         ! all blocks alone.
+        ! Memory: a block whose estimated dense matrices exceed 90% of CONF_MAX_BYTES_PER_CPU minus
+        ! the largest resident size of any rank (H, Davidson arrays and ccj are still allocated) is
+        ! skipped and listed in CSF.RES with its weight per level. L, S for FINAL.RES then come from
+        ! lsj unless the skipped weight is <= 1e-6 for every level. No check if the variable is not set.
         Use env_var, Only : GetEnvInteger
+        Use str_fmt, Only : FormattedMemSize
         Use mpi_f08
         Implicit None
         Integer, Intent(In) :: ncsf, nconf, mype, npes
+        Integer(Kind=int64) :: mem_rss, mem_budget
+        Real(dp) :: mem_blk
+        Real(dp), Allocatable :: blk_skip(:), wskip(:)
+        Integer :: nskip, ndb_max
+        Character(Len=16) :: memS1, memS2
 
         External :: DSYEV, DGEMM, DSYRK
         Integer, Parameter :: nch = 256, lstr = 200
@@ -1676,6 +1706,19 @@ Contains
             End Block
         End If
 
+        ! memory budget of one block, the same on every rank (see the header)
+        mem_rss = rss_bytes()
+        If (par) Then
+            mem_budget = mem_rss
+            Call MPI_Allreduce(mem_budget, mem_rss, 1, MPI_INTEGER8, MPI_MAX, MPI_COMM_WORLD, ierr)
+        End If
+        mem_budget = -1_int64
+        If (memTotalPerCPU > 0) mem_budget = Max(memTotalPerCPU - mem_rss, 0_int64)
+        ! the variable may not reach ranks on other nodes: the master's value for all
+        If (par) Call MPI_Bcast(mem_budget, 1, MPI_INTEGER8, 0, MPI_COMM_WORLD, ierr)
+        Allocate(blk_skip(nblk))
+        blk_skip = 0.d0
+
         Allocate(wtop(ntop,nlev,3), stop_(ntop,nlev,3), wsum(nlev), wsum2(nlev), xl(nlev), xs(nlev))
         wtop = -1.d0
         stop_ = ''
@@ -1824,6 +1867,19 @@ Contains
             Do g = 1, ngrp
                 goff(g+1) = goff(g) + gn(g)**2
             End Do
+            ! estimated peak of the block: opf (L^2, S^2), opg and the group eigenvectors, the
+            ! largest DSYRK product sq (<= nbk^2) with its move buffers x, xc (<= nbk x Nd x 4), cb
+            ndb_max = 0
+            Do i = blk_first(ib), blk_first(ib+1)-1
+                ndb_max = Max(ndb_max, Ndc(blk_cfg(i)))
+            End Do
+            mem_blk = 8.d0 * (3.d0*Real(nbk,dp)**2 + Real(nop-1,dp)*Real(goff(ngrp+1),dp) + &
+                      4.d0*Real(nbk,dp)*Real(ndb_max,dp) + Real(nbk,dp)*Real(nlev,dp))
+            If (mem_budget >= 0 .and. mem_blk > 0.9d0*Real(mem_budget,dp)) Then
+                blk_skip(ib) = mem_blk
+                Deallocate(gs, gn, gfc, goff, gcf, cfg_off, csf_cfg, csf_ic, dl, obo, otype, wst)
+                Cycle
+            End If
             ! level vectors on the block CSFs
             Allocate(cb(nbk,nlev))
             Do n = 1, nbk
@@ -1974,6 +2030,27 @@ Contains
             Deallocate(opf, opg, gv, cb, gs, gn, gfc, goff, gcf, cfg_off, csf_cfg, csf_ic, dl, obo, otype, wst)
         End Do
         Call Cpu_time(tend)
+        If (par) Then
+            Allocate(red(nblk))
+            red = blk_skip
+            Call MPI_Allreduce(red, blk_skip, nblk, MPI_DOUBLE_PRECISION, MPI_MAX, MPI_COMM_WORLD, ierr)
+            Deallocate(red)
+        End If
+        ! weight of the skipped blocks in every level (master)
+        nskip = Count(blk_skip > 0.d0)
+        Allocate(wskip(nlev))
+        wskip = 0.d0
+        If (mype == 0 .and. nskip > 0) Then
+            Do ib = 1, nblk
+                If (blk_skip(ib) <= 0.d0) Cycle
+                Do i = blk_first(ib), blk_first(ib+1)-1
+                    iconf = blk_cfg(i)
+                    Do ic = 1, ndcs(nc_neq(iconf))
+                        wskip(:) = wskip(:) + cc(mdcs(iconf) + ic, 1:nlev)**2
+                    End Do
+                End Do
+            End Do
+        End If
 
         ! results of all ranks to the master: sums, maxima, and the top terms of every rank
         If (par) Then
@@ -2025,9 +2102,12 @@ Contains
         ! L, S of the levels for FINAL.RES (pconf skips lsj when they are there for all levels)
         If (mype == 0) Then
             If (Allocated(comp_ls)) Deallocate(comp_ls)
-            Allocate(comp_ls(2,nlev))
-            comp_ls(1,:) = 0.5d0*(Sqrt(xl(1:nlev)+1.d0)-1.d0)
-            comp_ls(2,:) = 0.5d0*(Sqrt(xs(1:nlev)+1.d0)-1.d0)
+            ! <L^2>, <S^2> are sums over blocks: without the skipped ones only if their weight is negligible
+            If (Maxval(wskip) <= 1.d-6) Then
+                Allocate(comp_ls(2,nlev))
+                comp_ls(1,:) = 0.5d0*(Sqrt(xl(1:nlev)+1.d0)-1.d0)
+                comp_ls(2,:) = 0.5d0*(Sqrt(xs(1:nlev)+1.d0)-1.d0)
+            End If
         End If
 
         If (mype == 0) Then
@@ -2068,8 +2148,14 @@ Contains
                 Else
                     i = 2*Max(0, Nint(t(2)-0.5d0)) + 1
                 End If
-                Write(iu,'(1X,A,I0,A,F10.6,A,F10.6,3X,A)') 'level ', j, '   L =', t(1), '   S =', t(2), &
-                    Trim(term_str(2*Nint(t(1)), i, mj))
+                If (wskip(j) > 1.d-6) Then
+                    ! <L^2>, <S^2> miss the skipped blocks
+                    Write(iu,'(1X,A,I0,A,ES8.1,A)') 'level ', j, '   L, S incomplete: skipped weight ', wskip(j), &
+                        ' (see the end)'
+                Else
+                    Write(iu,'(1X,A,I0,A,F10.6,A,F10.6,3X,A)') 'level ', j, '   L =', t(1), '   S =', t(2), &
+                        Trim(term_str(2*Nint(t(1)), i, mj))
+                End If
                 Do a = 1, 3
                     Do i = 1, ntop
                         If (wtop(i,j,a) < 0.d0) Exit
@@ -2092,6 +2178,7 @@ Contains
                 ';  max J1j leakage = ', leakmax
             Write(iu,'(1X,A,ES9.2,A,ES9.2)') 'max |sum of weights - 1|: LS ', Maxval(Abs(wsum(1:nlev)-1.d0)), &
                 ',  J1j ', Maxval(Abs(wsum2(1:nlev)-1.d0))
+            If (nskip > 0) Call write_skipped(iu)
             Close(iu)
         End If
         ! two lines of < 80 characters; numbers without padding
@@ -2102,10 +2189,16 @@ Contains
             ' ranks, max |eig-int| = '//Trim(Adjustl(str))//', slowest rank '//Trim(Adjustl(tstr))//' s'
         If (devmax > 1.d-6 .or. leakmax > 1.d-6) Write(*,'(4X,A,2ES10.2)') &
             'WARNING: csf_composition: non-integer L^2/S^2 eigenvalues or J1j leakage:', devmax, leakmax
+        If (nskip > 0) Then
+            Write(str,'(ES8.1)') Maxval(wskip)
+            Write(*,'(4X,A,I0,A)') 'WARNING: csf_composition: skipped blocks (memory): ', nskip, ','
+            Write(*,'(4X,A)') 'largest weight in a level '//Trim(Adjustl(str))//'; see CSF.RES'
+        End If
+        If (mem_budget < 0) Write(*,'(4X,A)') 'csf_composition: CONF_MAX_BYTES_PER_CPU not set, no memory check'
         End If
 
         Deallocate(cc, jjp, pll, p0l, pls, p0s, w1, wc, sgn_n, sgn_q, nsg, hsh, ord, blk_first, blk_cfg, own)
-        Deallocate(wtop, stop_, wsum, wsum2, xl, xs, idet1, idet2)
+        Deallocate(wtop, stop_, wsum, wsum2, xl, xs, idet1, idet2, blk_skip, wskip)
 
     Contains
 
@@ -2120,6 +2213,48 @@ Contains
             z = z * (-7723592293110705685_int64)
             mix64 = Ieor(z, Shiftr(z, 31))
         End Function mix64
+
+        Subroutine write_skipped(iu_)
+            ! the blocks skipped for memory, with their weight per level (master, CSF.RES)
+            Integer, Intent(In) :: iu_
+            Integer :: ib_, r_, nb_, j_, c1_
+            Real(dp) :: w_(nlev)
+            Character(Len=lstr) :: s_
+            Character(Len=32) :: tok_
+            Call FormattedMemSize(mem_budget, memS1)
+            Write(iu_,'(1X,79("="))')
+            Write(iu_,'(1X,A,I0,A)') 'WARNING: skipped blocks: ', nskip, '. Their matrices need more than 90% of'
+            Write(iu_,'(1X,A)') 'CONF_MAX_BYTES_PER_CPU - largest resident size of a rank = '//Trim(memS1)//'.'
+            Write(iu_,'(1X,A)') 'Their weight is missing from the level sums above.'
+            Write(iu_,'(1X,A)') ' first conf    CSFs     memory  max weight  configuration'
+            Do ib_ = 1, nblk
+                If (blk_skip(ib_) <= 0.d0) Cycle
+                nb_ = 0
+                w_ = 0.d0
+                c1_ = Huge(1)
+                Do r_ = blk_first(ib_), blk_first(ib_+1)-1
+                    c1_ = Min(c1_, blk_cfg(r_))
+                    nb_ = nb_ + ndcs(nc_neq(blk_cfg(r_)))
+                    Do j_ = 1, ndcs(nc_neq(blk_cfg(r_)))
+                        w_ = w_ + cc(mdcs(blk_cfg(r_)) + j_, 1:nlev)**2
+                    End Do
+                End Do
+                Call FormattedMemSize(Int(blk_skip(ib_), int64), memS2)
+                s_ = ''
+                Do r_ = 1, nsg(c1_)
+                    Write(tok_,'(I0,A1)') sgn_n(2*r_-1,c1_), OrbLabels(sgn_n(2*r_,c1_)+1)
+                    If (sgn_q(r_,c1_) > 1) Write(tok_,'(A,I0)') Trim(tok_), sgn_q(r_,c1_)
+                    s_ = Trim(s_)//' '//tok_
+                End Do
+                Write(str,'(I11,I8,A11,ES12.2,2X)') c1_, nb_, Trim(memS2), Maxval(w_)
+                Call write_wrapped(iu_, str(1:44), Trim(AdjustL(s_)))
+            End Do
+            If (Maxval(wskip) > 1.d-6) Then
+                Write(iu_,'(1X,A)') 'Skipped weight > 1e-6: L, S of FINAL.RES are taken from lsj.'
+            Else
+                Write(iu_,'(1X,A)') 'Skipped weight <= 1e-6 in every level: L, S as above.'
+            End If
+        End Subroutine write_skipped
 
         Logical Function same_sig(i1, i2)
             Integer, Intent(In) :: i1, i2
