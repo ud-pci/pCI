@@ -72,7 +72,7 @@ Contains
         Integer, Parameter :: send_tag = 2001, return_tag = 2002, data_tag = 2003
         Type(MPI_STATUS) :: status
         Type(MPI_Datatype) :: mpi_type_real
-        Logical :: do_check, direct
+        Logical :: do_check, direct, stop_run
 
         Real(dp), Allocatable :: vec(:,:)
 
@@ -155,16 +155,26 @@ Contains
             nccj = iplace_cj(nconf_neq) + Int(ndcs(nconf_neq), int64)*ndc_neq(nconf_neq)
             ! one class goes in a single MPI message, whose count is a default Integer
             nblk_max = MaxVal(Int(ndcs(1:nconf_neq), int64)*ndc_neq(1:nconf_neq))
+            stop_run = .false.
             If (mype == 0) Then
                 Call FormattedMemSize(nccj*8_int64, memStr)
                 Write(strfmt,'(A,I0,A,I0,A)') 'jbasis: CSF coefficients nccj = ', nccj, ' ('//Trim(memStr)// &
-                    '), largest class ', nblk_max
+                    '), max class ', nblk_max
                 Write( *,'(4X,A)') Trim(strfmt)
                 Write(11,'(4X,A)') Trim(strfmt)
                 If (nblk_max > Int(Huge(1), int64)) Then
                     Write(*,'(4X,A)') 'ERROR: jbasis: a class has more than 2**31-1 CSF coefficients'
                     Call MPI_ABORT(MPI_COMM_WORLD, 1, ierr)
                 End If
+                Call csf_size_guard(nconf, npes, stop_run)
+            End If
+            ! CONF_CSF_NCSF_MAX exceeded: every rank stops here (no MPI_ABORT: no SIGTERM tracebacks)
+            Call MPI_Bcast(stop_run, 1, MPI_LOGICAL, 0, MPI_COMM_WORLD, ierr)
+            If (stop_run) Then
+                If (mype == 0) Close(11)
+                Call MPI_Finalize(ierr)
+                If (mype == 0) Error Stop 1
+                Stop
             End If
             If (nccj > 0) Call ccj_allocate(nccj, mype)
         End If
@@ -442,6 +452,148 @@ Contains
         End If
 
     End Subroutine jbasis
+
+    Subroutine csf_size_guard(nconf, npes, stop_run)
+        ! Master only, before the CSF coefficients are allocated. Configurations with many CSFs dominate
+        ! jbasis, the memory for nccj and the slowest FormH_sym rows. Prints rough estimates of the
+        ! jbasis and FormH_sym times (empirical rates) and warns about configurations with Ncsf > ncsf_warn,
+        ! listing the slowest rows. stop_run = a configuration has Ncsf > CONF_CSF_NCSF_MAX (default 0 = never);
+        ! jbasis then stops all ranks. Output lines stay within 80 characters.
+        ! FormH_sym: rows of configurations with Ncsf > ncsf_warn (at most nfull of them) are summed over all
+        ! configurations j <= i that differ by <= 2 orbitals (CompD, as FormConfNeighbors). The slowest of them
+        ! is a lower bound of the FormH_sym wall time; printed only if any.
+        Use env_var, Only : GetEnvInteger
+        Use determinants, Only : CompD
+        Implicit None
+        Integer, Intent(In) :: nconf, npes
+        Logical, Intent(Out) :: stop_run
+        Integer, Parameter :: ncsf_warn = 1000, ntop = 10, nfull = 2000
+        Real(dp), Parameter :: r_csf = 0.85e-9_dp, r_jb = 1.0e-9_dp, f_pre = 6.0e-3_dp, r_pair = 8.0e-5_dp
+        Integer :: iconf, jconf, ic, k, ncmax, nbig, nstop, nlimit, nw, icomp
+        Real(dp) :: xd, xc, yd, yc, t_row_max, t_jb, t_jb_max, t_jb_sum, nccj_big, nccj_all
+        Real(dp), Allocatable :: trow(:)
+        Integer, Allocatable :: orb(:,:), id1(:), id2(:)
+        Logical, Allocatable :: used(:), full(:)
+        Character(Len=256) :: str
+
+        nlimit = GetEnvInteger('CONF_CSF_NCSF_MAX', 0)
+        nw = Max(npes - 1, 1)
+        Allocate(trow(nconf), used(nconf), full(nconf))
+        ncmax = 0; nbig = 0; nstop = 0
+        Do iconf = 1, nconf
+            xd = Real(Ndc(iconf), dp); xc = Real(ndcs(nc_neq(iconf)), dp)
+            trow(iconf) = pair_cost(xd, xc, xd, xc)       ! diagonal block
+            If (xc == 0) trow(iconf) = 0
+            ncmax = Max(ncmax, ndcs(nc_neq(iconf)))
+            If (ndcs(nc_neq(iconf)) > ncsf_warn) nbig = nbig + 1
+            If (nlimit > 0 .and. ndcs(nc_neq(iconf)) > nlimit) nstop = nstop + 1
+        End Do
+
+        ! full rows for the heaviest configurations with Ncsf > ncsf_warn
+        full = .false.
+        If (nbig > 0) Then
+            Allocate(orb(Ne, nconf), id1(Ne), id2(Ne))
+            Do iconf = 1, nconf
+                If (Ndc(iconf) > 0) orb(:, iconf) = Nh(Iarr(1:Ne, Mdc(iconf) + 1))
+            End Do
+            used = .false.
+            Do k = 1, Min(nbig, nfull)
+                iconf = MaxLoc(trow, 1, .not. used)
+                used(iconf) = .true.
+                full(iconf) = .true.
+            End Do
+            Do iconf = 1, nconf
+                If (.not. full(iconf)) Cycle
+                xd = Real(Ndc(iconf), dp); xc = Real(ndcs(nc_neq(iconf)), dp)
+                id1 = orb(:, iconf)
+                Do jconf = 1, iconf - 1
+                    If (Ndc(jconf) == 0) Cycle
+                    If (ndcs(nc_neq(jconf)) == 0) Cycle
+                    id2 = orb(:, jconf)
+                    Call CompD(id1, id2, icomp)
+                    If (icomp > 2) Cycle
+                    yd = Real(Ndc(jconf), dp); yc = Real(ndcs(nc_neq(jconf)), dp)
+                    trow(iconf) = trow(iconf) + pair_cost(xd, xc, yd, yc)
+                End Do
+            End Do
+            Deallocate(orb, id1, id2)
+        End If
+        t_row_max = MaxVal(trow)
+
+        ! jbasis: one class per worker, cost Nd*Ncsf**2 (orthonormality check); nccj is stored per class
+        t_jb_max = 0; t_jb_sum = 0; nccj_big = 0; nccj_all = 0
+        Do ic = 1, nconf_neq
+            xd = Real(ndc_neq(ic), dp); xc = Real(ndcs(ic), dp)
+            t_jb = r_jb * Max(1.0_dp, xc / 1500.0_dp)**0.78_dp * xd * xc * xc
+            t_jb_sum = t_jb_sum + t_jb
+            t_jb_max = Max(t_jb_max, t_jb)
+            nccj_all = nccj_all + xd * xc
+            If (ndcs(ic) > ncsf_warn) nccj_big = nccj_big + xd * xc
+        End Do
+
+        Write(str,'(A,I0,A,I0,A,I0)') 'CSF size check: largest Ncsf = ', ncmax, '; ', nbig, &
+            ' configurations with Ncsf > ', ncsf_warn
+        Call put(str)
+        str = 'CSF size check: jbasis ~ '//Trim(hm(Max(t_jb_max, t_jb_sum / nw)))
+        If (nbig > 0) str = Trim(str)//', FormH_sym >= '//Trim(hm(t_row_max))//' (slowest row)'
+        Call put(str)
+
+        If (nbig > 0) Then
+            Write(str,'(A,I0,A,I0,A,F0.1,A)') 'WARNING: ', nbig, ' configurations with Ncsf > ', ncsf_warn, &
+                ' hold ', 100 * nccj_big / Max(nccj_all, 1.0_dp), '% of the CSF'
+            Call put(str)
+            Call put('coefficients. The slowest FormH_sym rows:')
+            Call put('     conf    Ncsf        Nd   FormH_sym row')
+            used = .false.
+            Do k = 1, Min(ntop, nconf)
+                iconf = MaxLoc(trow, 1, .not. used)
+                used(iconf) = .true.
+                If (.not. full(iconf)) Exit
+                Write(str,'(I9,I8,I10,3X,A)') iconf, ndcs(nc_neq(iconf)), Ndc(iconf), Trim(hm(trow(iconf)))
+                Call put(str)
+            End Do
+            Call put('Check their weights; drop small ones from CONF.INP.')
+            Call put('CONF_CSF_NCSF_MAX=N stops runs with Ncsf > N.')
+        End If
+        stop_run = (nstop > 0)
+        If (stop_run) Then
+            Write(str,'(A,I0,A,I0,A)') 'STOP: ', nstop, ' configurations with Ncsf > CONF_CSF_NCSF_MAX = ', &
+                nlimit, '.'
+            Call put(str)
+        End If
+        Deallocate(trow, used, full)
+
+    Contains
+
+        Subroutine put(s)
+            Character(Len=*), Intent(In) :: s
+            Write( *,'(4X,A)') Trim(s)
+            Write(11,'(4X,A)') Trim(s)
+        End Subroutine put
+
+        Function hm(t) Result(r)
+            Real(dp), Intent(In) :: t
+            Character(Len=16) :: r
+            If (t < 120) Then
+                Write(r,'(I0,A)') Nint(t), ' s'
+            Else If (t < 7200) Then
+                Write(r,'(I0,A)') Nint(t / 60), ' min'
+            Else If (t < 3 * 86400) Then
+                Write(r,'(F0.1,A)') t / 3600, ' h'
+            Else
+                Write(r,'(F0.1,A)') t / 86400, ' d'
+            End If
+        End Function hm
+
+        Real(dp) Function pair_cost(di, ci, dj, cj)
+            ! estimator cost of block (i, j) of row i: CSF transform + determinant prescreen + per-pair overhead
+            Real(dp), Intent(In) :: di, ci, dj, cj
+            Real(dp) :: r
+            r = r_csf * Max(1.0_dp, Max(ci, cj) / 1000.0_dp)**0.75_dp
+            pair_cost = r * (di * ci * cj + f_pre * di * dj * (cj + 100.0_dp)) + r_pair
+        End Function pair_cost
+
+    End Subroutine csf_size_guard
 
     Subroutine solve_j2(iconf_neq, iconf, ndi, ncsf_expected, idet1, idet2, mype, do_check, ncsfi, vec)
         ! Eigenvectors of J**2 with J=Jm for one class of nonequivalent configurations
