@@ -1503,7 +1503,7 @@ Contains
         Integer, Intent(In) :: ncsf, nconf, mype, npes
         Integer(Kind=int64) :: mem_rss, mem_budget
         Real(dp) :: mem_blk
-        Real(dp), Allocatable :: blk_skip(:), wskip(:)
+        Real(dp), Allocatable :: blk_skip(:), wskip(:), wblk(:,:)
         Integer :: nskip, ndb_max
         Character(Len=16) :: memS1, memS2
 
@@ -2044,6 +2044,19 @@ Contains
         nskip = Count(blk_skip > 0.d0)
         Allocate(wskip(nlev))
         wskip = 0.d0
+        ! weight of every block (nonrelativistic configuration) in every level, skipped or not (master)
+        If (mype == 0) Then
+            Allocate(wblk(nblk,nlev))
+            wblk = 0.d0
+            Do ib = 1, nblk
+                Do i = blk_first(ib), blk_first(ib+1)-1
+                    iconf = blk_cfg(i)
+                    Do ic = 1, ndcs(nc_neq(iconf))
+                        wblk(ib,:) = wblk(ib,:) + cc(mdcs(iconf) + ic, 1:nlev)**2
+                    End Do
+                End Do
+            End Do
+        End If
         If (mype == 0 .and. nskip > 0) Then
             Do ib = 1, nblk
                 If (blk_skip(ib) <= 0.d0) Cycle
@@ -2129,6 +2142,8 @@ Contains
             Write(iu,'(1X,A)') '       order, (J_k) and [J of all subshells up to k] as above'
             Write(iu,'(1X,A)') 'J1j/c: J1j weights summed over the core term L_c S_c J_c (J_c too);'
             Write(iu,'(1X,A)') '       the other subshells keep their labels, (J_k) and [..]'
+            Write(iu,'(1X,A)') 'conf : weights of the nonrelativistic configurations (sums over their'
+            Write(iu,'(1X,A)') '       CSFs, skipped blocks included), largest first'
             ! examples from this run: the leading LS and J1j terms of level 1
             If (wtop(1,1,1) >= 0.d0) Call write_wrapped(iu, ' e.g. LS : ', Trim(stop_(1,1,1)))
             If (wtop(1,1,2) >= 0.d0) Call write_wrapped(iu, ' e.g. J1j: ', Trim(stop_(1,1,2)))
@@ -2160,6 +2175,7 @@ Contains
                     Write(iu,'(1X,A,I0,A,F10.6,A,F10.6,3X,A)') 'level ', j, '   L =', t(1), '   S =', t(2), &
                         Trim(term_str(2*Nint(t(1)), i, mj))
                 End If
+                Call write_conf_weights(iu, j)
                 Do a = 1, 3
                     Do i = 1, ntop
                         If (wtop(i,j,a) < 0.d0) Exit
@@ -2203,6 +2219,7 @@ Contains
 
         Deallocate(cc, jjp, pll, p0l, pls, p0s, w1, wc, sgn_n, sgn_q, nsg, hsh, ord, blk_first, blk_cfg, own)
         Deallocate(wtop, stop_, wsum, wsum2, xl, xs, idet1, idet2, blk_skip, wskip)
+        If (Allocated(wblk)) Deallocate(wblk)
 
     Contains
 
@@ -2218,13 +2235,63 @@ Contains
             mix64 = Ieor(z, Shiftr(z, 31))
         End Function mix64
 
+        Subroutine nr_name(iconf_, s)
+            ! "4f13 6s2": n l shells of configuration iconf_ in orbital order, occupations summed over j
+            Integer, Intent(In) :: iconf_
+            Character(Len=*), Intent(Out) :: s
+            Integer :: r_, kk, qq
+            Logical :: done(Ns)
+            Character(Len=16) :: tok
+            s = ''
+            done = .False.
+            Do kk = 1, Ns
+                If (done(kk)) Cycle
+                If (.not. Any(nip(ni_conf(iconf_):nf_conf(iconf_)) == kk)) Cycle
+                Do r_ = kk, Ns
+                    If (Nn(r_) == Nn(kk) .and. Ll(r_) == Ll(kk)) done(r_) = .True.
+                End Do
+                qq = 0
+                Do r_ = 1, nsg(iconf_)
+                    If (sgn_n(2*r_-1,iconf_) == Nn(kk) .and. sgn_n(2*r_,iconf_) == Ll(kk)) qq = sgn_q(r_,iconf_)
+                End Do
+                If (qq == 0) Cycle
+                Write(tok,'(I0,A1)') Nn(kk), OrbLabels(Ll(kk)+1)
+                If (qq > 1) Write(tok,'(A,I0)') Trim(tok), qq
+                s = Trim(s)//' '//tok
+            End Do
+            s = AdjustL(s)
+        End Subroutine nr_name
+
+        Subroutine write_conf_weights(iu_, j_)
+            ! "conf :  0.9407 4f13 6s2;  0.0402 4f13 6p2; ...": the ntop largest block weights of level j_
+            ! (>= 5e-5), as many as fit in one line of 80 characters
+            Integer, Intent(In) :: iu_, j_
+            Integer :: k_, ib_
+            Logical :: used_(nblk)
+            Character(Len=lstr) :: nm_
+            Character(Len=4*lstr) :: line_
+            Character(Len=8) :: w_
+            used_ = .False.
+            line_ = ''
+            Do k_ = 1, Min(ntop, nblk)
+                ib_ = Maxloc(wblk(:,j_), 1, Mask=.not. used_)
+                used_(ib_) = .True.
+                If (wblk(ib_,j_) < 5.d-5) Exit
+                Call nr_name(Minval(blk_cfg(blk_first(ib_):blk_first(ib_+1)-1)), nm_)
+                Write(w_,'(F6.4)') wblk(ib_,j_)
+                If (7 + Len_Trim(line_) + 1 + 2 + Len_Trim(w_) + 1 + Len_Trim(nm_) > 80) Exit
+                If (k_ > 1) line_ = Trim(line_)//';'
+                line_ = Trim(line_)//'  '//Trim(w_)//' '//Trim(nm_)
+            End Do
+            If (Len_Trim(line_) > 0) Write(iu_,'(A)') ' conf :'//Trim(line_)
+        End Subroutine write_conf_weights
+
         Subroutine write_skipped(iu_)
             ! the blocks skipped for memory, with their weight per level (master, CSF.RES)
             Integer, Intent(In) :: iu_
             Integer :: ib_, r_, nb_, j_, c1_
             Real(dp) :: w_(nlev)
             Character(Len=lstr) :: s_
-            Character(Len=32) :: tok_
             Call FormattedMemSize(mem_budget, memS1)
             Write(iu_,'(1X,79("="))')
             Write(iu_,'(1X,A,I0,A)') 'WARNING: skipped blocks: ', nskip, '. Their matrices need more than 90% of'
@@ -2244,14 +2311,9 @@ Contains
                     End Do
                 End Do
                 Call FormattedMemSize(Int(blk_skip(ib_), int64), memS2)
-                s_ = ''
-                Do r_ = 1, nsg(c1_)
-                    Write(tok_,'(I0,A1)') sgn_n(2*r_-1,c1_), OrbLabels(sgn_n(2*r_,c1_)+1)
-                    If (sgn_q(r_,c1_) > 1) Write(tok_,'(A,I0)') Trim(tok_), sgn_q(r_,c1_)
-                    s_ = Trim(s_)//' '//tok_
-                End Do
+                Call nr_name(c1_, s_)
                 Write(str,'(I11,I8,A11,ES12.2,2X)') c1_, nb_, Trim(memS2), Maxval(w_)
-                Call write_wrapped(iu_, str(1:44), Trim(AdjustL(s_)))
+                Call write_wrapped(iu_, str(1:44), Trim(s_))
             End Do
             If (Maxval(wskip) > 1.d-6) Then
                 Write(iu_,'(1X,A)') 'Skipped weight > 1e-6: L, S of FINAL.RES are taken from lsj.'
