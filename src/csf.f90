@@ -473,6 +473,8 @@ Contains
         Logical, Intent(Out) :: stop_run
         Integer, Parameter :: ncsf_warn = 1000, ntop = 10, nfull = 2000
         Real(dp), Parameter :: r_csf = 0.85e-9_dp, r_jb = 1.0e-9_dp, f_pre = 6.0e-3_dp, r_pair = 8.0e-5_dp
+        ! compute_zzc_block uses DGEMM for blocks with nci*ncj >= 1024: f_dgemm x the flat rate there
+        Real(dp), Parameter :: f_dgemm = 0.080_dp
         Integer :: iconf, jconf, ic, k, ncmax, nbig, nstop, nlimit, nw, icomp
         Real(dp) :: xd, xc, yd, yc, t_row_max, t_jb, t_jb_max, t_jb_sum, nccj_big, nccj_all
         Real(dp), Allocatable :: trow(:)
@@ -593,7 +595,11 @@ Contains
             ! estimator cost of block (i, j) of row i: CSF transform + determinant prescreen + per-pair overhead
             Real(dp), Intent(In) :: di, ci, dj, cj
             Real(dp) :: r
-            r = r_csf * Max(1.0_dp, Max(ci, cj) / 1000.0_dp)**0.75_dp
+            If (ci * cj >= 1024.0_dp) Then
+                r = r_csf * f_dgemm
+            Else
+                r = r_csf * Max(1.0_dp, Max(ci, cj) / 1000.0_dp)**0.75_dp
+            End If
             pair_cost = r * (di * ci * cj + f_pre * di * dj * (cj + 100.0_dp)) + r_pair
         End Function pair_cost
 
