@@ -1470,10 +1470,10 @@ Contains
         ! kCSF=3, master only, after csf_leading and before unsym/restore_det_order (it needs ccj and the
         ! determinant order of jbasis). Appends to CSF.RES the composition of every level in two coupling
         ! schemes (the jj scheme is the CSF basis itself, csf_leading). Per nonrelativistic configuration
-        ! (block), with c = the open n l shell of lowest orbital index:
-        !  LS : joint eigenspaces of L^2, S^2, L_c^2, S_c^2: "4f6(7F) 6s 5d  9D";
+        ! (block), with p = the open n l shell of lowest orbital index:
+        !  LS : joint eigenspaces of L^2, S^2, L_p^2, S_p^2: "4f6(7F) 6s 5d  9D";
         !  J1j: at fixed occupations of the other relativistic subshells o_1, o_2, ... (orbital order), joint
-        !       eigenspaces of L_c^2, S_c^2, J_c^2, J_{o_k}^2 and J^2(c + o_1 + ... + o_k):
+        !       eigenspaces of L_p^2, S_p^2, J_p^2, J_{o_k}^2 and J^2(p + o_1 + ... + o_k):
         !       "4f6(7F1) 6s1/2(1/2)[3/2] 5d3/2(3/2)[0]".
         ! Both are defined by operators only, so they do not depend on the coupling order of the CSFs.
         ! The operators are built in the CSF basis of the block from one-electron operators (build_fast):
@@ -1481,14 +1481,14 @@ Contains
         ! orbitals), so C^T O^2 C = 2 X^T X + Z^T Z + C^T Z with X = O_{+1} C on the determinants with
         ! 2M = Jm+2 and Z = O_z C. The one-electron elements are those of lsj (pconf plus_l, p0_l, plus_s,
         ! p0_s, copied in lsc_one; j = l + s), with the same radial approximation
-        ! <P_{n l j=l-1/2}|P_{n l j=l+1/2}> = 1. CONF_CSF_COMP=3 builds L^2, S^2, L_c^2, S_c^2 instead from
+        ! <P_{n l j=l-1/2}|P_{n l j=l+1/2}> = 1. CONF_CSF_COMP=3 builds L^2, S^2, L_p^2, S_p^2 instead from
         ! all determinant pairs with the two-electron formulas of lsj_det (lsc_term; slow, for checks).
         ! The operators are diagonalized one after the other in the eigenspaces of the previous ones;
         ! weights are summed over what remains degenerate (repeated terms with the same labels).
-        ! L_c, S_c and the J-type operators conserve the occupations of o_1, o_2, ..., so they are built
+        ! L_p, S_p and the J-type operators conserve the occupations of o_1, o_2, ..., so they are built
         ! and stored per group of equal occupations; only L^2 and S^2 are full block matrices. Order:
-        ! L_c^2, S_c^2 per group; LS = L^2, S^2 projected on each (L_c, S_c) eigenspace; J1j = the
-        ! J-type operators per group, after L_c^2, S_c^2.
+        ! L_p^2, S_p^2 per group; LS = L^2, S^2 projected on each (L_p, S_p) eigenspace; J1j = the
+        ! J-type operators per group, after L_p^2, S_p^2.
         ! Eigenvalues must be (2L)(2L+2) etc.: the largest deviation is printed, and so is the largest
         ! one-electron element of a group operator on a move between different groups (must vanish).
         ! CONF_CSF_COMP=0 switches it off; 2 (and 3) also list the dimension of every LS eigenspace and
@@ -1517,12 +1517,12 @@ Contains
         Integer, Parameter :: nch = 256, lstr = 200
         Integer :: icomp_on, nlev, j, i, k, ios, iu, idum, ntop, ib, nblk, nbk, a, b, ic, jc, ia
         Integer :: iconf, jconf, ndi, ndj, nci, ncj, n, n0, n1e, ncfg, op, mxsh, nsh, nmax_blk
-        Integer :: nc_core, l_core, q_core, g, ihead, nop, no, ngrp
+        Integer :: n_par, l_par, q_par, g, ihead, nop, no, ngrp
         Integer, Allocatable :: sgn_n(:,:), sgn_q(:,:), nsg(:), ord(:), blk_first(:), blk_cfg(:), cfg_off(:)
         Integer, Allocatable :: csf_cfg(:), csf_ic(:), obo(:), otype(:), gcf(:), gs(:), gn(:), gfc(:), goff(:)
         Integer(Kind=int64), Allocatable :: hsh(:)
         Integer, Allocatable :: idet1(:), idet2(:)
-        Real(dp), Allocatable :: cc(:,:), opf(:,:,:), opg(:,:), cb(:,:), y(:,:,:), aij(:,:,:), w1(:), wc(:), wst(:,:)
+        Real(dp), Allocatable :: cc(:,:), opf(:,:,:), opg(:,:), cb(:,:), y(:,:,:), aij(:,:,:), w1(:), wpar(:), wst(:,:)
         Real(dp), Allocatable :: pll(:,:), p0l(:,:), pls(:,:), p0s(:,:), wtop(:,:,:), wsum(:), wsum2(:), xl(:), xs(:), jjp(:)
         Real(type_real), Allocatable :: ccs(:)
         Real(type_real) :: ek, xj
@@ -1548,7 +1548,7 @@ Contains
         Integer, Allocatable :: own(:)
         Real(dp), Allocatable :: red(:), red2(:), wall(:)
         Character(Len=lstr), Allocatable :: sall(:,:,:,:)
-        Character(Len=5), Parameter :: sname(3) = ['LS   ', 'J1j  ', 'J1j/c']
+        Character(Len=5), Parameter :: sname(3) = ['LS   ', 'J1j  ', 'J1j/p']
 
         If (Allocated(class_lab)) Deallocate(class_lab)
         par = npes > 1
@@ -1617,7 +1617,7 @@ Contains
         End If
 
         ! one-electron matrix elements of l+, l0, s+, s0 between the one-electron states (as in lsj)
-        Allocate(pll(Nst,Nst), p0l(Nst,Nst), pls(Nst,Nst), p0s(Nst,Nst), w1(Nst), wc(Nst))
+        Allocate(pll(Nst,Nst), p0l(Nst,Nst), pls(Nst,Nst), p0s(Nst,Nst), w1(Nst), wpar(Nst))
         Do i = 1, Nst
             Do k = 1, Nst
                 pll(i,k) = lsc_one(1, i, k)
@@ -1752,7 +1752,7 @@ Contains
             If (own(ib) /= mype) Cycle
             ihead = blk_cfg(blk_first(ib))
 
-            ! parent shell c: the open n l shell of lowest orbital index (else the shell of lowest index)
+            ! parent shell p: the open n l shell of lowest orbital index (else the shell of lowest index)
             iconf = ihead
             k = 0
             Do i = ni_conf(iconf), nf_conf(iconf)
@@ -1762,11 +1762,11 @@ Contains
                 End If
             End Do
             If (k == 0) k = Minval(nip(ni_conf(iconf):nf_conf(iconf)))
-            nc_core = Nn(k)
-            l_core = Ll(k)
-            q_core = 0
+            n_par = Nn(k)
+            l_par = Ll(k)
+            q_par = 0
             Do b = 1, nsg(iconf)
-                If (sgn_n(2*b-1,iconf) == nc_core .and. sgn_n(2*b,iconf) == l_core) q_core = sgn_q(b,iconf)
+                If (sgn_n(2*b-1,iconf) == n_par .and. sgn_n(2*b,iconf) == l_par) q_par = sgn_q(b,iconf)
             End Do
             ! other relativistic subshells of the block, in orbital order
             Block
@@ -1775,7 +1775,7 @@ Contains
                 Do a = blk_first(ib), blk_first(ib+1)-1
                     Do i = ni_conf(blk_cfg(a)), nf_conf(blk_cfg(a))
                         k = nip(i)
-                        If (.not. (Nn(k) == nc_core .and. Ll(k) == l_core)) used(k) = .True.
+                        If (.not. (Nn(k) == n_par .and. Ll(k) == l_par)) used(k) = .True.
                     End Do
                 End Do
                 no = Count(used)
@@ -1788,25 +1788,25 @@ Contains
                     End If
                 End Do
             End Block
-            ! operators: 1 L, 2 S (all), 3 L_c, 4 S_c, 5 J_c, 5+k J_{o_k}, 5+no+k J(c+o_1..o_k), k < no
+            ! operators: 1 L, 2 S (all), 3 L_p, 4 S_p, 5 J_p, 5+k J_{o_k}, 5+no+k J(p+o_1..o_k), k < no
             nop = 5 + no + Max(no-1, 0)
             Allocate(otype(nop), wst(Nst,nop))
             otype(1:5) = [1, 2, 1, 2, 3]
             otype(6:nop) = 3
             Do i = 1, Nst
                 k = Nh(i)
-                wc(i) = Merge(1.d0, 0.d0, Nn(k) == nc_core .and. Ll(k) == l_core)
+                wpar(i) = Merge(1.d0, 0.d0, Nn(k) == n_par .and. Ll(k) == l_par)
                 wst(i,1:2) = 1.d0
-                wst(i,3:5) = wc(i)
+                wst(i,3:5) = wpar(i)
                 Do a = 1, no
                     wst(i,5+a) = Merge(1.d0, 0.d0, k == obo(a))
                 End Do
                 Do a = 1, no-1
-                    wst(i,5+no+a) = Merge(1.d0, 0.d0, wc(i) > 0.d0 .or. Any(obo(1:a) == k))
+                    wst(i,5+no+a) = Merge(1.d0, 0.d0, wpar(i) > 0.d0 .or. Any(obo(1:a) == k))
                 End Do
             End Do
 
-            ! groups: equal occupations of the subshells o_1..o_no. L_c, S_c and the J-type operators
+            ! groups: equal occupations of the subshells o_1..o_no. L_p, S_p and the J-type operators
             ! conserve them, so their matrices are stored per group; the configurations of the block are
             ! reordered group by group, so that every group is a contiguous range of the block CSFs
             Block
@@ -1906,7 +1906,7 @@ Contains
             tmm = 0.d0
             Call build_fast()
             If (icomp_on >= 3) Then
-            ! CONF_CSF_COMP=3: L^2, S^2, L_c^2, S_c^2 again from all determinant pairs (lsj_det formulas)
+            ! CONF_CSF_COMP=3: L^2, S^2, L_p^2, S_p^2 again from all determinant pairs (lsj_det formulas)
             Do a = blk_first(ib), blk_first(ib+1)-1
                 iconf = blk_cfg(a)
                 ndi = Ndc(iconf)
@@ -1968,7 +1968,7 @@ Contains
             End If
 
             Call Cpu_time(tb1)
-            ! ---- per group: L_c^2, S_c^2 (shared by LS and J1j)
+            ! ---- per group: L_p^2, S_p^2 (shared by LS and J1j)
             Allocate(gv(ngrp))
             Do g = 1, ngrp
                 If (gn(g) == 0) Cycle
@@ -1978,10 +1978,10 @@ Contains
                 End Do
             End Do
 
-            ! ---- LS: in every (L_c, S_c) eigenspace (spread over the groups), L^2 and then S^2
+            ! ---- LS: in every (L_p, S_p) eigenspace (spread over the groups), L^2 and then S^2
             Call ls_spaces()
 
-            ! ---- J1j: per group, J_c^2, J_{o_k}^2 and the chain J^2(c+o_1..o_k)
+            ! ---- J1j: per group, J_p^2, J_{o_k}^2 and the chain J^2(p+o_1..o_k)
             Block
                 Integer :: gg, cl, nk, ik
                 Integer :: okg(no)
@@ -1996,8 +1996,8 @@ Contains
                     Do a = 1, no
                         okg(a) = occ_of(gfc(gg), obo(a))
                     End Do
-                    ! J1j/c: the same weights summed over the core term at fixed outer labels (one group
-                    ! holds all core terms of given outer occupations)
+                    ! J1j/p: the same weights summed over the parent term at fixed outer labels (one group
+                    ! holds all parent terms of given outer occupations)
                     Allocate(keys(gv(gg)%ns), wk(nlev,gv(gg)%ns))
                     nk = 0
                     Do cl = 1, gv(gg)%ns
@@ -2010,7 +2010,7 @@ Contains
                         Deallocate(z)
                         Call j1j_string(okg, gv(gg)%lb(:,cl), str)
                         Call add_w(2, wv, str, 0, 0)
-                        Call j1j_string(okg, gv(gg)%lb(:,cl), str, nocore=.True.)
+                        Call j1j_string(okg, gv(gg)%lb(:,cl), str, nopar=.True.)
                         ik = 0
                         Do k = 1, nk
                             If (keys(k) == str) ik = k
@@ -2023,7 +2023,7 @@ Contains
                         End If
                         wk(:,ik) = wk(:,ik) + wv
                         If (icomp_on >= 2) Write(*,'(A,I0,4(1X,I0),99(1X,I0))') 'CSF_COMP J1j ', ib, gv(gg)%ln(cl), &
-                            l_core, q_core, no, (Ll(obo(k)), Jj(obo(k)), okg(k), k=1,no), gv(gg)%lb(3:nop,cl)
+                            l_par, q_par, no, (Ll(obo(k)), Jj(obo(k)), okg(k), k=1,no), gv(gg)%lb(3:nop,cl)
                     End Do
                     Do ik = 1, nk
                         Call add_w(3, wk(:,ik), keys(ik), 0, 0)
@@ -2141,12 +2141,12 @@ Contains
         Else
             Write(iu,'(/1X,A,I0,A)') 'Level composition in three coupling schemes (up to ', ntop, &
                 ' terms per level)'
-            Write(iu,'(1X,A)') 'core = the open n l shell of lowest orbital index of each configuration'
+            Write(iu,'(1X,A)') 'parent = the open n l shell of lowest orbital index of each configuration'
             Write(iu,'(1X,A)') 'jj   : the kCSF=3 CSFs themselves, see the table above'
-            Write(iu,'(1X,A)') 'LS   : total L and S, with the LS term of the core shell in parentheses'
-            Write(iu,'(1X,A)') 'J1j  : the core LS coupled to its J_c; the other subshells in orbital'
+            Write(iu,'(1X,A)') 'LS   : total L and S, with the LS term of the parent shell in parentheses'
+            Write(iu,'(1X,A)') 'J1j  : the parent LS coupled to its J_p; the other subshells in orbital'
             Write(iu,'(1X,A)') '       order, (J_k) and [J of all subshells up to k] as above'
-            Write(iu,'(1X,A)') 'J1j/c: J1j weights summed over the core term L_c S_c J_c (J_c too);'
+            Write(iu,'(1X,A)') 'J1j/p: J1j weights summed over the parent term L_p S_p J_p (J_p too);'
             Write(iu,'(1X,A)') '       the other subshells keep their labels, (J_k) and [..]'
             Write(iu,'(1X,A)') 'conf : weights of the nonrelativistic configurations (sums over their'
             Write(iu,'(1X,A)') '       CSFs, skipped blocks included), largest first'
@@ -2223,7 +2223,7 @@ Contains
         If (mem_budget < 0) Write(*,'(4X,A)') 'csf_composition: CONF_MAX_BYTES_PER_CPU not set, no memory check'
         End If
 
-        Deallocate(cc, jjp, pll, p0l, pls, p0s, w1, wc, sgn_n, sgn_q, nsg, hsh, ord, blk_first, blk_cfg, own)
+        Deallocate(cc, jjp, pll, p0l, pls, p0s, w1, wpar, sgn_n, sgn_q, nsg, hsh, ord, blk_first, blk_cfg, own)
         Deallocate(wtop, stop_, wsum, wsum2, xl, xs, idet1, idet2, blk_skip, wskip)
         If (Allocated(wblk)) Deallocate(wblk)
 
@@ -2472,7 +2472,7 @@ Contains
         End Subroutine refine_group
 
         Subroutine ls_spaces()
-            ! LS eigenspaces. For every (L_c, S_c) label: W = the group eigenvectors with that label, as
+            ! LS eigenspaces. For every (L_p, S_p) label: W = the group eigenvectors with that label, as
             ! columns over the block CSFs (block-sparse, one group per column); L^2 and S^2 are projected
             ! on W (W^T L^2 W, cost ~ 2 nbk sum_g gn(g)^2 per operator over all labels) and refined there
             Integer :: npair, p_, r_, m, g_, s_, l_, nq_, cl, lv, nm, mr
@@ -2566,7 +2566,7 @@ Contains
 
         Subroutine add_w(isch, wv, lstr_, x2l, x2s)
             ! weights wv(1:nlev) of one term (isch = 1 LS, with 2L = x2l, 2S = x2s; 2 J1j; 3 J1j summed
-            ! over the core term)
+            ! over the parent term)
             Integer, Intent(In) :: isch, x2l, x2s
             Real(dp), Intent(In) :: wv(:)
             Character(Len=*), Intent(In) :: lstr_
@@ -2634,36 +2634,36 @@ Contains
                 End Do
                 Write(tok,'(I0,A1)') Nn(kk), OrbLabels(Ll(kk)+1)
                 If (qq > 1) Write(tok,'(A,I0)') Trim(tok), qq
-                If (Nn(kk) == nc_core .and. Ll(kk) == l_core .and. qq < 4*Ll(kk)+2) &
+                If (Nn(kk) == n_par .and. Ll(kk) == l_par .and. qq < 4*Ll(kk)+2) &
                     tok = Trim(tok)//'('//Trim(term_str(lb(3),lb(4),-1))//')'
                 s = Trim(s)//' '//tok
             End Do
             s = Trim(AdjustL(s))//'  '//Trim(term_str(lb(1),lb(2),-1))
         End Subroutine ls_string
 
-        Subroutine j1j_string(oq, lb, s, nocore)
+        Subroutine j1j_string(oq, lb, s, nopar)
             ! "4f6(7F1) 6s1/2(1/2)[3/2] 5d3/2(3/2)[0]": parent shell with term and J, then the other
             ! subshells in orbital order with (J_k) if open and [J of everything up to k] once two parts are open.
-            ! nocore: without the core term ("4f6 6s1/2(1/2)[3/2] 5d3/2(3/2)[0]"), for the J1j/c sums
+            ! nopar: without the parent term ("4f6 6s1/2(1/2)[3/2] 5d3/2(3/2)[0]"), for the J1j/p sums
             Integer, Intent(In) :: oq(:), lb(:)
             Character(Len=*), Intent(Out) :: s
-            Logical, Intent(In), Optional :: nocore
+            Logical, Intent(In), Optional :: nopar
             Integer :: kk, nopen, x2
             Character(Len=48) :: tok
             Character(Len=12) :: s2
-            Write(tok,'(I0,A1)') nc_core, OrbLabels(l_core+1)
-            If (q_core > 1) Write(tok,'(A,I0)') Trim(tok), q_core
+            Write(tok,'(I0,A1)') n_par, OrbLabels(l_par+1)
+            If (q_par > 1) Write(tok,'(A,I0)') Trim(tok), q_par
             nopen = 0
-            If (q_core > 0 .and. q_core < 4*l_core+2) Then
-                If (.not. Present(nocore)) Then
+            If (q_par > 0 .and. q_par < 4*l_par+2) Then
+                If (.not. Present(nopar)) Then
                     tok = Trim(tok)//'('//Trim(term_str(lb(3),lb(4),lb(5)))//')'
-                Else If (.not. nocore) Then
+                Else If (.not. nopar) Then
                     tok = Trim(tok)//'('//Trim(term_str(lb(3),lb(4),lb(5)))//')'
                 End If
                 nopen = 1
             End If
             s = tok
-            If (q_core == 0) s = ''
+            If (q_par == 0) s = ''
             Do kk = 1, no
                 If (oq(kk) == 0) Cycle
                 Write(tok,'(I0,A1,I0,"/2")') Nn(obo(kk)), OrbLabels(Ll(obo(kk))+1), Jj(obo(kk))
@@ -2721,13 +2721,13 @@ Contains
 
         Subroutine build_fast()
             ! 4 O^2 of the block in its CSF basis from one-electron moves: opf(:,:,1:2) = L^2, S^2 (full),
-            ! opg(:,op) = L_c^2, S_c^2 (op 3, 4) and the J-type operators (op 5..nop, type otype, orbital
+            ! opg(:,op) = L_p^2, S_p^2 (op 3, 4) and the J-type operators (op 5..nop, type otype, orbital
             ! mask wst), per group. For every target configuration tb of the block and every source
             ! configuration sa that differs from it by at most one electron (always within one n l),
             ! X = O C_sa on the determinants of tb, O = l_{+1}, s_{+1} (target 2M = Jm+2) or l_z, s_z
             ! (target 2M = Jm). Then O^2(sa,sc) += 4*2 X_sa^T X_sc (raising) or 4 X_sa^T X_sc (z), and for
-            ! the z part also O^2(tb,sa) += 4 C_tb^T X_sa. Sources: L, S all; L_c, S_c the group of tb (a
-            ! move inside shell c keeps the other occupations); J-type operators tb itself (they conserve
+            ! the z part also O^2(tb,sa) += 4 C_tb^T X_sa. Sources: L, S all; L_p, S_p the group of tb (a
+            ! move inside shell p keeps the other occupations); J-type operators tb itself (they conserve
             ! every subshell occupation). A move that lands in tb from another source with a nonzero
             ! element of such an operator would be lost: its size goes into leakmax. The upper triangle in
             ! configuration order is accumulated and mirrored at the end.
@@ -2891,7 +2891,7 @@ Contains
                             End If
                         End Do
                     End Do
-                    ! L_c^2, S_c^2: source pairs of the group of tb (one DSYRK), into the group matrix
+                    ! L_p^2, S_p^2: source pairs of the group of tb (one DSYRK), into the group matrix
                     Deallocate(sq)
                     Allocate(sq(Max(totg,1),Max(totg,1)))
                     Do op_ = 3, 4
@@ -2937,7 +2937,7 @@ Contains
                 End Do
             End Do
             If (Allocated(dt)) Deallocate(dt)
-            ! mirror the upper configuration blocks: L^2, S^2 over the block, L_c^2, S_c^2 in the groups
+            ! mirror the upper configuration blocks: L^2, S^2 over the block, L_p^2, S_p^2 in the groups
             Do aq = 1, nbq
                 ncia = ndcs(nc_neq(blk_cfg(q0+aq)))
                 If (ncia == 0) Cycle
@@ -3172,8 +3172,8 @@ Contains
             Call Rspq(id1, id2, is, nf, i1, j1, i2, j2)
             If (nf > 2) Return
             Call lsc_term(id1, is, nf, i1, j1, i2, j2, w1, tt(1), tt(2))
-            If (Any(wc(id1(1:Ne)) > 0.d0) .or. Any(wc(id2(1:Ne)) > 0.d0)) &
-                Call lsc_term(id1, is, nf, i1, j1, i2, j2, wc, tt(3), tt(4))
+            If (Any(wpar(id1(1:Ne)) > 0.d0) .or. Any(wpar(id2(1:Ne)) > 0.d0)) &
+                Call lsc_term(id1, is, nf, i1, j1, i2, j2, wpar, tt(3), tt(4))
         End Subroutine lsc_det
 
         Subroutine lsc_term(id1, is, nf, i1, j1, i2, j2, wm, tl, ts)
