@@ -48,6 +48,10 @@ Module csf
     ! (spec_mode = 0, 1, 2)
     Integer(Kind=int64), Allocatable :: zob_key(:), spec_hash(:)
     Integer, Allocatable             :: spec_perm(:), spec_part(:), spec_mark(:), occ_i(:), occ_j(:), spec_cap(:)
+    ! compute_zzc_block work arrays (formh_sym): rows of H C_j and of C_i for one DGEMM, partner lists
+    Integer, Parameter               :: zz_nb = 128
+    Real(dp), Allocatable            :: zz_a(:,:), zz_b(:,:), zz_h(:)
+    Integer, Allocatable             :: zz_pj(:)
     Logical, Allocatable             :: spec_shell(:)
     Integer                          :: spec_mode = 0, spec_nkey = 0
 
@@ -3795,6 +3799,7 @@ Contains
 
         deallocate(buf)
         deallocate(zzc)
+        If (Allocated(zz_a)) Deallocate(zz_a, zz_b, zz_h, zz_pj)
         ! Private copies (CONF_CCJ_SHARED=0) are needed after FormH only by the master (unsym)
         If (.not. ccj_shared .and. mype /= 0 .and. ccj_alloc) Then
             Deallocate(ccj_module)
@@ -4067,11 +4072,17 @@ Contains
     End Subroutine resize_real
 
     Subroutine compute_zzc_block(iconf, jconf, idf, nci, ndi, ncj, ndj, iconf_neq, jconf_neq, ccj, zzc, buf, idet1, idet2)
-        ! Compute the CSF-level matrix element block zzc(nci,ncj) for a given (iconf, jconf) pair.
+        ! Compute the CSF-level matrix element block zzc(nci,ncj) = C_i^T H C_j for a given (iconf, jconf) pair.
         ! Called by the calculation stage of formh_sym.
         ! Only the determinant pairs whose spectator orbitals can allow a nonzero element reach Hmatrix
-        ! (see spectator_prepare; idif = 0, 1, 2); every other pair of the block is zero. The nonzero terms
-        ! are added in the same order as in the full loop, so the block is the same to the last bit.
+        ! (see spectator_prepare; idif = 0, 1, 2); every other pair of the block is zero.
+        ! Small blocks (nci*ncj < zz_small): per determinant n of iconf, buf = (H C_j)(n,:), then the rank-1
+        ! update zzc += C_i(n,:)^T buf, as before.
+        ! Larger blocks: the nonzero H(n,k) of zz_nb determinants n are kept as partner lists (CSR); then
+        ! B = (H C_j)(rows,:) is formed column by column of C_j (one column of ndj values stays in cache for
+        ! all rows), A = C_i(rows,:) is gathered, and zzc += A^T B is one DGEMM. The rank-1 update read zzc
+        ! along its second index (stride max_ndcs) and C_i with stride ndi, and was memory bound.
+        ! The sums of a block are reordered, so zzc changes at the rounding level.
         Implicit None
 
         Integer,  Intent(In)    :: iconf, jconf, idf, nci, ndi, ncj, ndj, iconf_neq, jconf_neq
@@ -4079,23 +4090,45 @@ Contains
         Real(dp), Intent(Out)   :: zzc(:,:)
         Real(dp), Intent(InOut) :: buf(:)
         Integer, Allocatable, Intent(InOut) :: idet1(:), idet2(:)
-        Integer  :: n1, n2, k1, k2, n, k, id, jd, ic, jc, ip, npart
-        Integer(Kind=int64) :: iccj, jccj
-        Logical  :: grouped, any_h
-        Real(dp) :: hij
+        External :: DGEMM
+        Integer, Parameter :: zz_small = 1024
+        Integer  :: n1, n2, k1, k2, n, k, id, jd, ic, jc, ip, npart, p, p0, nrow, ldz, r
+        Integer  :: rp(zz_nb+1), rid(zz_nb)
+        Integer(Kind=int64) :: iccj, jccj, ibase, jbase, off
+        Logical  :: grouped, any_h, small
+        Real(dp) :: hij, sm
 
         zzc(1:nci,1:ncj) = 0.d0
+        ldz = Size(zzc, 1)
         n1 = mdc(iconf) + 1
         n2 = n1 + ndc(iconf) - 1
         k1 = mdc(jconf) + 1
         k2 = k1 + ndc(jconf) - 1
+        ibase = iplace_cj(iconf_neq)
+        jbase = iplace_cj(jconf_neq)
+        small = (nci*ncj < zz_small)
+        If (.not. small) Then
+            ! work arrays: zz_nb rows of width max_ndcs; partner lists start with room for zz_nb full rows
+            ! of 64 partners and grow when a row could overflow them
+            If (.not. Allocated(zz_a)) Allocate(zz_a(zz_nb, Size(zzc,1)), zz_b(zz_nb, Size(zzc,2)))
+            If (.not. Allocated(zz_h)) Allocate(zz_h(64*zz_nb), zz_pj(64*zz_nb))
+        End If
         grouped = .false.
         If (idf <= 2) Call spectator_prepare(n1, k1, ndj, grouped)
+        nrow = 0
+        rp(1) = 0
         do n = n1, n2
             id = n - n1 + 1
             idet1(1:Ne) = Iarr(1:Ne,n)
-            buf(1:ncj) = 0.d0
-            any_h = .false.
+            If (small) Then
+                buf(1:ncj) = 0.d0
+                any_h = .false.
+            Else
+                ! room for every partner of this row
+                If (rp(nrow+1) + ndj > Size(zz_h)) Call zz_grow(rp(nrow+1) + ndj)
+                p0 = rp(nrow+1)
+                p = p0
+            End If
             If (grouped) Then
                 ! possible partners of determinant n, in determinant order
                 Call spectator_partners(n, npart)
@@ -4106,11 +4139,17 @@ Contains
                     if (Kdsig.NE.0) E_k = Diag(k)
                     call Hmatrix(idf, idet1, idet2, hij)
                     if (dabs(hij).lt.1.d-20) cycle
-                    any_h = .true.
-                    do jc = 1, ncj
-                        jccj = jd + (jc-1)*ndj + iplace_cj(jconf_neq)
-                        buf(jc) = buf(jc) + hij*ccj(jccj)
-                    end do
+                    If (small) Then
+                        any_h = .true.
+                        do jc = 1, ncj
+                            jccj = jd + (jc-1)*ndj + jbase
+                            buf(jc) = buf(jc) + hij*ccj(jccj)
+                        end do
+                    Else
+                        p = p + 1
+                        zz_h(p) = hij
+                        zz_pj(p) = jd
+                    End If
                 end do
             Else
                 do k = k1, k2
@@ -4118,23 +4157,78 @@ Contains
                     if (Kdsig.NE.0) E_k = Diag(k)
                     call Hmatrix(idf, idet1, idet2, hij)
                     if (dabs(hij).lt.1.d-20) cycle
-                    any_h = .true.
                     jd = k - k1 + 1
-                    do jc = 1, ncj
-                        jccj = jd + (jc-1)*ndj + iplace_cj(jconf_neq)
-                        buf(jc) = buf(jc) + hij*ccj(jccj)
-                    end do
+                    If (small) Then
+                        any_h = .true.
+                        do jc = 1, ncj
+                            jccj = jd + (jc-1)*ndj + jbase
+                            buf(jc) = buf(jc) + hij*ccj(jccj)
+                        end do
+                    Else
+                        p = p + 1
+                        zz_h(p) = hij
+                        zz_pj(p) = jd
+                    End If
                 end do
             End If
-            ! a row without partners adds nothing to zzc
-            If (.not. any_h) cycle
-            do ic = 1, nci
-                iccj = id + (ic-1)*ndi + iplace_cj(iconf_neq)
-                do jc = 1, ncj
-                    zzc(ic,jc) = zzc(ic,jc) + buf(jc)*ccj(iccj)
+            If (small) Then
+                ! a row without partners adds nothing to zzc
+                If (.not. any_h) cycle
+                do ic = 1, nci
+                    iccj = id + (ic-1)*ndi + ibase
+                    do jc = 1, ncj
+                        zzc(ic,jc) = zzc(ic,jc) + buf(jc)*ccj(iccj)
+                    end do
+                end do
+            Else
+                If (p == p0) cycle
+                nrow = nrow + 1
+                rp(nrow+1) = p
+                rid(nrow) = id
+                If (nrow == zz_nb) Call zz_flush()
+            End If
+        end do
+        If (nrow > 0) Call zz_flush()
+
+    Contains
+
+        Subroutine zz_flush()
+            ! zzc += A^T B for the nrow collected rows
+            do jc = 1, ncj
+                off = jbase + Int(jc-1, int64)*ndj
+                do r = 1, nrow
+                    sm = 0.d0
+                    do p = rp(r)+1, rp(r+1)
+                        sm = sm + zz_h(p)*ccj(off + zz_pj(p))
+                    end do
+                    zz_b(r, jc) = sm
                 end do
             end do
-        end do
+            do ic = 1, nci
+                off = ibase + Int(ic-1, int64)*ndi
+                do r = 1, nrow
+                    zz_a(r, ic) = ccj(off + rid(r))
+                end do
+            end do
+            Call DGEMM('T', 'N', nci, ncj, nrow, 1.d0, zz_a, zz_nb, zz_b, zz_nb, 1.d0, zzc, ldz)
+            nrow = 0
+            rp(1) = 0
+        End Subroutine zz_flush
+
+        Subroutine zz_grow(nneed)
+            Integer, Intent(In) :: nneed
+            Real(dp), Allocatable :: th(:)
+            Integer, Allocatable :: tj(:)
+            Integer :: nn, nold
+            nold = Size(zz_h)
+            nn = Max(nneed, 2*nold)
+            Allocate(th(nn), tj(nn))
+            th(1:nold) = zz_h
+            tj(1:nold) = zz_pj
+            Call Move_alloc(th, zz_h)
+            Call Move_alloc(tj, zz_pj)
+        End Subroutine zz_grow
+
     End Subroutine compute_zzc_block
 
     Subroutine spectator_prepare(n1, k1, ndj, grouped)
