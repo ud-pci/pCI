@@ -55,7 +55,7 @@ Program pconf
     Use conf_variables
     Use mpi_f08
     Use csf, Only : jbasis_init, jbasis, nonequiv_conf, formh_sym, unsym, restore_det_order, ccj_free, ccj_bytes_rank, &
-                    csf_leading, csf_composition, comp_ls
+                    csf_leading, csf_composition, comp_ls, comp_note
     use determinants, only : Wdet, calcNd0, Dinit, Det_Number, Det_List, Jterm, Rdet, bits_per_int, &
                             Barr, FormBarr, convert_int_rep_to_bit_rep, num_ints_bit_rep
     Use integrals, only : Rint, BuildGauntLUT, BuildHintLUT, BuildHintSLUT, BuildGintHash, BuildGintSHash, BuildISLUT
@@ -325,7 +325,7 @@ Program pconf
     ! Call LSJ routines if kLSJ=1.
     ! kCSF=3: csf_composition has already computed <L^2>, <S^2> of the levels in the CSF basis, with the
     ! one-electron elements and radial approximation of lsj, so lsj is skipped. lsj runs as before if
-    ! the composition did not give all Nlv levels (CONF_CSF_COMP=0, CONF.WFS missing or short).
+    ! the composition did not give all Nlv levels (comp_note says why).
     If (KLSJ == 1) Then
         ls_from_csf = .False.
         If (mype == 0 .and. kCSF == 3) Then
@@ -341,8 +341,12 @@ Program pconf
                 Write(11,'(4X,A)') 'kCSF=3: L, S taken from the CSF composition (CSF.RES); lsj skipped'
             End If
         Else
-            If (mype == 0 .and. kCSF == 3) Write(*,'(4X,A)') &
-                'kCSF=3: no CSF composition for all levels (CONF_CSF_COMP=0?); L, S from lsj'
+            If (mype == 0 .and. kCSF == 3) Then
+                If (Allocated(comp_ls)) comp_note = 'fewer levels in CONF.WFS than Nlv'
+                If (Len_Trim(comp_note) == 0) comp_note = 'no CSF composition'
+                Write( *,'(4X,A)') 'kCSF=3: L, S from lsj ('//Trim(comp_note)//')'
+                Write(11,'(4X,A)') 'kCSF=3: L, S from lsj ('//Trim(comp_note)//')'
+            End If
             Call AllocateLSJArrays(mype)
             If (mype == 0) Call Rdet('CONF.DET')
             Call MPI_Barrier(MPI_COMM_WORLD, mpierr)

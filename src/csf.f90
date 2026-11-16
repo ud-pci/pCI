@@ -40,6 +40,8 @@ Module csf
     ! kCSF=3: effective L, S of the levels from csf_composition (master; comp_ls(1:2,lev)), used by pconf
     ! in place of lsj when it holds all Nlv levels. Not allocated if the composition did not run.
     Real(dp), Allocatable, Public  :: comp_ls(:,:)
+    ! why comp_ls is missing (master; empty if it is there), for the message of pconf
+    Character(Len=64), Public      :: comp_note = ''
 
     ! Spectator prescreen of compute_zzc_block (spectator_prepare): Zobrist keys of the one-electron states,
     ! shell capacities, shell occupations of the two configurations, the sorted key table of the column
@@ -1498,10 +1500,16 @@ Contains
         ! loaded rank); the master gathers the results and writes CSF.RES. The workers need ccj_module,
         ! so with CONF_CCJ_SHARED=0 (private copies, freed on the workers after FormH) the master does
         ! all blocks alone.
-        ! Memory: a block whose estimated dense matrices exceed 90% of CONF_MAX_BYTES_PER_CPU minus
-        ! the largest resident size of any rank (H, Davidson arrays and ccj are still allocated) is
-        ! skipped and listed in CSF.RES with its weight per level. L, S for FINAL.RES then come from
-        ! lsj unless the skipped weight is <= 1e-6 for every level. No check if the variable is not set.
+        ! Before the blocks start, comp_block_cost estimates the time (one core, x f_node) and the peak
+        ! memory of every block. Memory: a block whose estimate exceeds 90% of CONF_MAX_BYTES_PER_CPU
+        ! minus the largest resident size of any rank (H, Davidson arrays and ccj are still allocated)
+        ! is skipped (no check if the variable is not set). Time: blocks above CONF_CSF_COMP_TMAX seconds
+        ! (default 0 = no cap) are skipped. Skipped blocks are listed in CSF.RES with their weight per
+        ! level; L, S for FINAL.RES then come from lsj unless the skipped weight is <= 1e-6 for every
+        ! level. The other blocks go to the ranks by their estimated time; the master prints the slowest
+        ! rank, the largest block and the sum. If the slowest rank exceeds CONF_CSF_COMP_TTOT seconds
+        ! (default 1800; 0 = no limit) the composition is switched off (a note in CSF.RES; lsj gives
+        ! L, S). CONF_CSF_COMP=2 also prints the estimate of every block next to its timers.
         Use env_var, Only : GetEnvInteger
         Use str_fmt, Only : FormattedMemSize
         Use mpi_f08
@@ -1510,8 +1518,22 @@ Contains
         Integer(Kind=int64) :: mem_rss, mem_budget
         Real(dp) :: mem_blk
         Real(dp), Allocatable :: blk_skip(:), wskip(:), wblk(:,:)
-        Integer :: nskip, ndb_max
+        Integer :: nskip
         Character(Len=16) :: memS1, memS2
+        ! time model (comp_block_cost): node factor f_node (full node against one core, empirical)
+        ! and a fixed cost per block; the cap CONF_CSF_COMP_TMAX (s, 0 = none)
+        Real(dp), Parameter :: f_node = 1.2d0, r_blk = 1.d-3
+        Real(dp), Allocatable :: blk_tc(:,:), blk_t(:), blk_tskip(:)
+        Real(dp) :: t_slow
+        Integer :: tmax_comp, nskip_t, ttot_comp
+        ! CONF_CSF_COMP=2: resident size at the start of the block and its largest value inside it
+        ! (sampled where the temporaries of each phase are allocated), to check the memory estimate
+        Integer(Kind=int64) :: rss_b0, rss_pk
+        Real(dp), Allocatable :: blk_mem(:)
+        Type :: t_lt
+            Real(dp), Allocatable :: n(:,:)
+        End Type
+        Type(t_lt), Allocatable :: ltc(:,:)
 
         External :: DSYEV, DGEMM, DSYRK
         Integer, Parameter :: nch = 256, lstr = 200
@@ -1527,7 +1549,7 @@ Contains
         Real(type_real), Allocatable :: ccs(:)
         Real(type_real) :: ek, xj
         Real(dp) :: t(4), devmax, leakmax, tstart, tend, tb0, tb1, tb2, tmv, tmm, tx0, tx1
-        Logical :: same
+        Logical :: same, comp_off
         Character(Len=lstr), Allocatable :: stop_(:,:,:)
         Character(Len=lstr) :: str
         Character(Len=16) :: tstr
@@ -1556,10 +1578,16 @@ Contains
             icomp_on = GetEnvInteger('CONF_CSF_COMP', 1)
             ntop = GetEnvInteger('CONF_CSF_NTOP', 5)
             If (ntop <= 0) ntop = 5
+            tmax_comp = Max(GetEnvInteger('CONF_CSF_COMP_TMAX', 0), 0)
+            ttot_comp = Max(GetEnvInteger('CONF_CSF_COMP_TTOT', 1800), 0)
+            comp_note = ''
+            If (icomp_on <= 0) comp_note = 'CONF_CSF_COMP=0'
         End If
         If (par) Then
             Call MPI_Bcast(icomp_on, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
             Call MPI_Bcast(ntop, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
+            Call MPI_Bcast(tmax_comp, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
+            Call MPI_Bcast(ttot_comp, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
         End If
         If (icomp_on <= 0) Return
         ! the workers can take part only if they still have ccj_module (shared window)
@@ -1590,6 +1618,7 @@ Contains
         If (par) Call MPI_Bcast(nlev, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
         If (nlev == 0) Then
             If (Allocated(cc)) Deallocate(cc, jjp)
+            If (mype == 0) comp_note = 'no level vectors in CONF.WFS'
             Return
         End If
         If (par) Then
@@ -1686,36 +1715,6 @@ Contains
         ! are not adjacent (rare) by a final pass that compares block heads
         Call merge_blocks()
 
-        ! owner rank of every block: estimated cost nbk^2 * (determinants per configuration), largest
-        ! first to the least loaded rank (the same on every rank)
-        Allocate(own(nblk))
-        own = 0
-        If (par) Then
-            Block
-                Real(dp) :: cost(nblk), load(0:npes-1)
-                Logical :: taken(nblk)
-                Integer :: nd_, kb
-                Do ib = 1, nblk
-                    nbk = 0
-                    nd_ = 0
-                    Do i = blk_first(ib), blk_first(ib+1)-1
-                        nbk = nbk + ndcs(nc_neq(blk_cfg(i)))
-                        nd_ = nd_ + Ndc(blk_cfg(i))
-                    End Do
-                    cost(ib) = Real(nbk,dp)**2 * Real(nd_,dp) / (blk_first(ib+1)-blk_first(ib))
-                End Do
-                load = 0.d0
-                taken = .False.
-                Do kb = 1, nblk
-                    ib = Maxloc(cost, 1, Mask=.not. taken)
-                    taken(ib) = .True.
-                    ir = Minloc(load, 1) - 1
-                    own(ib) = ir
-                    load(ir) = load(ir) + cost(ib)
-                End Do
-            End Block
-        End If
-
         ! memory budget of one block, the same on every rank (see the header)
         mem_rss = rss_bytes()
         If (par) Then
@@ -1726,8 +1725,82 @@ Contains
         If (memTotalPerCPU > 0) mem_budget = Max(memTotalPerCPU - mem_rss, 0_int64)
         ! the variable may not reach ranks on other nodes: the master's value for all
         If (par) Call MPI_Bcast(mem_budget, 1, MPI_INTEGER8, 0, MPI_COMM_WORLD, ierr)
-        Allocate(blk_skip(nblk))
+
+        ! estimated time and memory of every block (comp_block_cost; the same on every rank). Blocks
+        ! above the memory budget (blk_skip = bytes) or the time cap (blk_tskip = s) are skipped
+        Allocate(blk_tc(3,nblk), blk_t(nblk), blk_tskip(nblk), blk_skip(nblk), blk_mem(nblk))
+        Allocate(ltc(0:Maxval(Ll(1:Ns)),0:4*Maxval(Ll(1:Ns))+2))
+        blk_tskip = 0.d0
         blk_skip = 0.d0
+        Do ib = 1, nblk
+            Call comp_block_cost(ib, blk_tc(:,ib), mem_blk)
+            blk_mem(ib) = mem_blk
+            blk_t(ib) = 0.d0
+            If (Sum(blk_tc(:,ib)) > 0.d0) blk_t(ib) = f_node * Sum(blk_tc(:,ib)) + r_blk
+            If (mem_budget >= 0 .and. mem_blk > 0.9d0*Real(mem_budget,dp)) Then
+                blk_skip(ib) = mem_blk
+            Else If (tmax_comp > 0 .and. blk_t(ib) > Real(tmax_comp,dp)) Then
+                blk_tskip(ib) = blk_t(ib)
+            End If
+        End Do
+        Deallocate(ltc)
+        nskip_t = Count(blk_tskip > 0.d0)
+        nskip = nskip_t + Count(blk_skip > 0.d0)
+
+        ! owner rank of every block: largest estimated time first to the least loaded rank (the same on
+        ! every rank); skipped blocks are left out
+        Allocate(own(nblk))
+        own = 0
+        t_slow = Sum(blk_t, Mask=blk_tskip <= 0.d0 .and. blk_skip <= 0.d0)
+        If (par) Then
+            Block
+                Real(dp) :: cost(nblk), load(0:npes-1)
+                Logical :: taken(nblk)
+                Integer :: kb
+                cost = Merge(blk_t, 0.d0, blk_tskip <= 0.d0 .and. blk_skip <= 0.d0)
+                load = 0.d0
+                taken = .False.
+                Do kb = 1, nblk
+                    ib = Maxloc(cost, 1, Mask=.not. taken)
+                    taken(ib) = .True.
+                    ir = Minloc(load, 1) - 1
+                    own(ib) = ir
+                    load(ir) = load(ir) + cost(ib)
+                End Do
+                t_slow = Maxval(load)
+            End Block
+        End If
+        ! the whole composition is switched off above CONF_CSF_COMP_TTOT (s on the slowest rank)
+        comp_off = (ttot_comp > 0 .and. t_slow > Real(ttot_comp,dp))
+        If (mype == 0) Then
+            ! estimate of the blocks that run (lines < 80 characters)
+            ib = Maxloc(blk_t, 1, Mask=blk_tskip <= 0.d0 .and. blk_skip <= 0.d0)
+            nbk = 0
+            If (ib > 0) Then
+                Do i = blk_first(ib), blk_first(ib+1)-1
+                    nbk = nbk + ndcs(nc_neq(blk_cfg(i)))
+                End Do
+            End If
+            Write(*,'(4X,A)') 'kCSF=3 composition estimate (rough): slowest rank '//Trim(fmt_t(t_slow))//','
+            If (ib > 0) Write(*,'(4X,A,I0,A)') '        largest block '//Trim(fmt_t(blk_t(ib)))//' (', nbk, &
+                ' CSFs), all blocks '//Trim(fmt_t(Sum(blk_t, Mask=blk_tskip <= 0.d0 .and. blk_skip <= 0.d0)))
+            If (nskip > 0) Write(*,'(4X,A,I0,A,I0,A)') '        not counted: blocks skipped for memory ', &
+                nskip-nskip_t, ', for time ', nskip_t, ' (see CSF.RES)'
+            If (comp_off) Then
+                Write(*,'(4X,A,I0,A)') '        above CONF_CSF_COMP_TTOT = ', ttot_comp, &
+                    ' s: composition switched off'
+                comp_note = 'composition estimate above CONF_CSF_COMP_TTOT'
+                Open(newunit=iu,file='CSF.RES',status='UNKNOWN',position='APPEND',action='WRITE',iostat=ios)
+                If (ios == 0) Then
+                    Write(iu,'(/1X,A)') 'Level composition switched off: estimated '//Trim(fmt_t(t_slow))// &
+                        ' on the slowest rank'
+                    Write(iu,'(1X,A,I0,A)') 'exceeds CONF_CSF_COMP_TTOT = ', ttot_comp, &
+                        ' s (0 = no limit). L, S of FINAL.RES from lsj.'
+                    Close(iu)
+                End If
+            End If
+        End If
+        If (comp_off) Return
 
         Allocate(wtop(ntop,nlev,3), stop_(ntop,nlev,3), wsum(nlev), wsum2(nlev), xl(nlev), xs(nlev))
         wtop = -1.d0
@@ -1750,24 +1823,15 @@ Contains
             If (nbk == 0) Cycle
             nmax_blk = Max(nmax_blk, nbk)
             If (own(ib) /= mype) Cycle
+            If (blk_tskip(ib) > 0.d0 .or. blk_skip(ib) > 0.d0) Cycle
+            If (icomp_on >= 2) Then
+                rss_b0 = rss_bytes()
+                rss_pk = rss_b0
+            End If
             ihead = blk_cfg(blk_first(ib))
 
             ! parent shell p: the open n l shell of lowest orbital index (else the shell of lowest index)
-            iconf = ihead
-            k = 0
-            Do i = ni_conf(iconf), nf_conf(iconf)
-                If (shell_open(iconf, nip(i))) Then
-                    If (k == 0) k = nip(i)
-                    If (k > 0) k = Min(k, nip(i))
-                End If
-            End Do
-            If (k == 0) k = Minval(nip(ni_conf(iconf):nf_conf(iconf)))
-            n_par = Nn(k)
-            l_par = Ll(k)
-            q_par = 0
-            Do b = 1, nsg(iconf)
-                If (sgn_n(2*b-1,iconf) == n_par .and. sgn_n(2*b,iconf) == l_par) q_par = sgn_q(b,iconf)
-            End Do
+            Call parent_of(ihead, n_par, l_par, q_par)
             ! other relativistic subshells of the block, in orbital order
             Block
                 Logical :: used(Ns)
@@ -1877,19 +1941,6 @@ Contains
             Do g = 1, ngrp
                 goff(g+1) = goff(g) + gn(g)**2
             End Do
-            ! estimated peak of the block: opf (L^2, S^2), opg and the group eigenvectors, the
-            ! largest DSYRK product sq (<= nbk^2) with its move buffers x, xc (<= nbk x Nd x 4), cb
-            ndb_max = 0
-            Do i = blk_first(ib), blk_first(ib+1)-1
-                ndb_max = Max(ndb_max, Ndc(blk_cfg(i)))
-            End Do
-            mem_blk = 8.d0 * (3.d0*Real(nbk,dp)**2 + Real(nop-1,dp)*Real(goff(ngrp+1),dp) + &
-                      4.d0*Real(nbk,dp)*Real(ndb_max,dp) + Real(nbk,dp)*Real(nlev,dp))
-            If (mem_budget >= 0 .and. mem_blk > 0.9d0*Real(mem_budget,dp)) Then
-                blk_skip(ib) = mem_blk
-                Deallocate(gs, gn, gfc, goff, gcf, cfg_off, csf_cfg, csf_ic, dl, obo, otype, wst)
-                Cycle
-            End If
             ! level vectors on the block CSFs
             Allocate(cb(nbk,nlev))
             Do n = 1, nbk
@@ -2037,17 +2088,17 @@ Contains
                 blk_first(ib+1)-blk_first(ib), ' configurations, ', nbk, ' CSFs, ', ngrp, &
                 ' groups; operators ', tb1-tb0, ' s (moves ', tmv, ', products ', tmm, &
                 '), diagonalization and weights ', tb2-tb1, ' s'
+            If (icomp_on >= 2) Then
+                Call FormattedMemSize(Int(blk_mem(ib), int64), memS1)
+                Call FormattedMemSize(rss_pk - rss_b0, memS2)
+                Write(*,'(A,I0,A,F9.2,A,F9.2,A,F9.2,A)') 'CSF_COMP estimate ', ib, ': moves ', &
+                    blk_tc(1,ib), ', products ', blk_tc(2,ib), ', diagonalization ', blk_tc(3,ib), &
+                    ' s (one core, no node factor); memory '//Trim(memS1)//', measured (RSS) '//Trim(memS2)
+            End If
             Deallocate(opf, opg, gv, cb, gs, gn, gfc, goff, gcf, cfg_off, csf_cfg, csf_ic, dl, obo, otype, wst)
         End Do
         Call Cpu_time(tend)
-        If (par) Then
-            Allocate(red(nblk))
-            red = blk_skip
-            Call MPI_Allreduce(red, blk_skip, nblk, MPI_DOUBLE_PRECISION, MPI_MAX, MPI_COMM_WORLD, ierr)
-            Deallocate(red)
-        End If
-        ! weight of the skipped blocks in every level (master)
-        nskip = Count(blk_skip > 0.d0)
+        ! weight of the skipped blocks (memory or time) in every level (master)
         Allocate(wskip(nlev))
         wskip = 0.d0
         ! weight of every block (nonrelativistic configuration) in every level, skipped or not (master)
@@ -2065,7 +2116,7 @@ Contains
         End If
         If (mype == 0 .and. nskip > 0) Then
             Do ib = 1, nblk
-                If (blk_skip(ib) <= 0.d0) Cycle
+                If (blk_skip(ib) <= 0.d0 .and. blk_tskip(ib) <= 0.d0) Cycle
                 Do i = blk_first(ib), blk_first(ib+1)-1
                     iconf = blk_cfg(i)
                     Do ic = 1, ndcs(nc_neq(iconf))
@@ -2126,6 +2177,7 @@ Contains
         If (mype == 0) Then
             If (Allocated(comp_ls)) Deallocate(comp_ls)
             ! <L^2>, <S^2> are sums over blocks: without the skipped ones only if their weight is negligible
+            If (Maxval(wskip) > 1.d-6) comp_note = 'skipped blocks, see CSF.RES'
             If (Maxval(wskip) <= 1.d-6) Then
                 Allocate(comp_ls(2,nlev))
                 comp_ls(1,:) = 0.5d0*(Sqrt(xl(1:nlev)+1.d0)-1.d0)
@@ -2217,14 +2269,15 @@ Contains
             'WARNING: csf_composition: non-integer L^2/S^2 eigenvalues or J1j leakage:', devmax, leakmax
         If (nskip > 0) Then
             Write(str,'(ES8.1)') Maxval(wskip)
-            Write(*,'(4X,A,I0,A)') 'WARNING: csf_composition: skipped blocks (memory): ', nskip, ','
+            Write(*,'(4X,A,I0,A,I0,A,I0,A)') 'WARNING: csf_composition: skipped blocks: ', nskip, &
+                ' (memory ', nskip-nskip_t, ', time ', nskip_t, '),'
             Write(*,'(4X,A)') 'largest weight in a level '//Trim(Adjustl(str))//'; see CSF.RES'
         End If
         If (mem_budget < 0) Write(*,'(4X,A)') 'csf_composition: CONF_MAX_BYTES_PER_CPU not set, no memory check'
         End If
 
         Deallocate(cc, jjp, pll, p0l, pls, p0s, w1, wpar, sgn_n, sgn_q, nsg, hsh, ord, blk_first, blk_cfg, own)
-        Deallocate(wtop, stop_, wsum, wsum2, xl, xs, idet1, idet2, blk_skip, wskip)
+        Deallocate(wtop, stop_, wsum, wsum2, xl, xs, idet1, idet2, blk_skip, wskip, blk_tc, blk_t, blk_tskip, blk_mem)
         If (Allocated(wblk)) Deallocate(wblk)
 
     Contains
@@ -2293,19 +2346,25 @@ Contains
         End Subroutine write_conf_weights
 
         Subroutine write_skipped(iu_)
-            ! the blocks skipped for memory, with their weight per level (master, CSF.RES)
+            ! the blocks skipped for memory or time, with their weight per level (master, CSF.RES)
             Integer, Intent(In) :: iu_
             Integer :: ib_, r_, nb_, j_, c1_
             Real(dp) :: w_(nlev)
             Character(Len=lstr) :: s_
-            Call FormattedMemSize(mem_budget, memS1)
             Write(iu_,'(1X,79("="))')
-            Write(iu_,'(1X,A,I0,A)') 'WARNING: skipped blocks: ', nskip, '. Their matrices need more than 90% of'
-            Write(iu_,'(1X,A)') 'CONF_MAX_BYTES_PER_CPU - largest resident size of a rank = '//Trim(memS1)//'.'
+            Write(iu_,'(1X,A,I0,A,I0,A,I0,A)') 'WARNING: skipped blocks: ', nskip, ' (memory ', nskip-nskip_t, &
+                ', time ', nskip_t, ').'
+            If (nskip > nskip_t) Then
+                Call FormattedMemSize(mem_budget, memS1)
+                Write(iu_,'(1X,A)') 'memory: the matrices of the block need more than 90% of'
+                Write(iu_,'(1X,A)') 'CONF_MAX_BYTES_PER_CPU - largest resident size of a rank = '//Trim(memS1)//'.'
+            End If
+            If (nskip_t > 0) Write(iu_,'(1X,A,I0,A)') &
+                'time: the estimated time of the block exceeds CONF_CSF_COMP_TMAX = ', tmax_comp, ' s.'
             Write(iu_,'(1X,A)') 'Their weight is missing from the level sums above.'
-            Write(iu_,'(1X,A)') ' first conf    CSFs     memory  max weight  configuration'
+            Write(iu_,'(1X,A)') ' first conf    CSFs  mem./time  max weight  configuration'
             Do ib_ = 1, nblk
-                If (blk_skip(ib_) <= 0.d0) Cycle
+                If (blk_skip(ib_) <= 0.d0 .and. blk_tskip(ib_) <= 0.d0) Cycle
                 nb_ = 0
                 w_ = 0.d0
                 c1_ = Huge(1)
@@ -2316,7 +2375,11 @@ Contains
                         w_ = w_ + cc(mdcs(blk_cfg(r_)) + j_, 1:nlev)**2
                     End Do
                 End Do
-                Call FormattedMemSize(Int(blk_skip(ib_), int64), memS2)
+                If (blk_tskip(ib_) > 0.d0) Then
+                    memS2 = fmt_t(blk_tskip(ib_))
+                Else
+                    Call FormattedMemSize(Int(blk_skip(ib_), int64), memS2)
+                End If
                 Call nr_name(c1_, s_)
                 Write(str,'(I11,I8,A11,ES12.2,2X)') c1_, nb_, Trim(memS2), Maxval(w_)
                 Call write_wrapped(iu_, str(1:44), Trim(s_))
@@ -2438,6 +2501,7 @@ Contains
                     nlb(iop,nnew) = x2
                     i0 = p
                 End Do
+                Call rss_mark()
                 Deallocate(tt, bb, ev)
             End Do
             ngr = nnew
@@ -2559,6 +2623,7 @@ Contains
                     If (icomp_on >= 2) Write(*,'(A,I0,1X,I0,5(1X,I0),2X,A)') 'CSF_COMP LS ', ib, nbk, &
                         qlb(1:4,cl), qln(cl), Trim(str)
                 End Do
+                Call rss_mark()
                 Deallocate(tm, ml, yw, q, qst, qln, qlb)
             End Do
             Deallocate(pg, pc, done_, mem, moff, wv)
@@ -2599,6 +2664,316 @@ Contains
             wtop(p,lv,isch) = wv
             stop_(p,lv,isch) = lstr_
         End Subroutine put_top
+
+        Subroutine rss_mark()
+            ! CONF_CSF_COMP=2: largest resident size inside the current block
+            If (icomp_on >= 2) rss_pk = Max(rss_pk, rss_bytes())
+        End Subroutine rss_mark
+
+        Subroutine parent_of(iconf_, np_, lp_, qp_)
+            ! parent shell of configuration iconf_: the open n l shell of lowest orbital index (else the
+            ! shell of lowest index); np_, lp_ = its n, l; qp_ = its nonrelativistic occupation
+            Integer, Intent(In) :: iconf_
+            Integer, Intent(Out) :: np_, lp_, qp_
+            Integer :: i_, k_, r_
+            k_ = 0
+            Do i_ = ni_conf(iconf_), nf_conf(iconf_)
+                If (shell_open(iconf_, nip(i_))) Then
+                    If (k_ == 0) k_ = nip(i_)
+                    If (k_ > 0) k_ = Min(k_, nip(i_))
+                End If
+            End Do
+            If (k_ == 0) k_ = Minval(nip(ni_conf(iconf_):nf_conf(iconf_)))
+            np_ = Nn(k_)
+            lp_ = Ll(k_)
+            qp_ = 0
+            Do r_ = 1, nsg(iconf_)
+                If (sgn_n(2*r_-1,iconf_) == np_ .and. sgn_n(2*r_,iconf_) == lp_) qp_ = sgn_q(r_,iconf_)
+            End Do
+        End Subroutine parent_of
+
+        Subroutine comp_block_cost(ib_, tc_, mem_)
+            ! Time model of block ib_: tc_ = (moves, products, diagonalization) in s on one core, without
+            ! the node factor, and mem_ = its peak memory in bytes.
+            ! Per configuration: d = determinants at M = J, c = CSFs, d - c = determinants at M = J+1.
+            ! For every target t of build_fast (all configurations, at M = J+1 and M = J) with ndb > 0
+            ! determinants and the sources s (with CSFs, <= one electron away; totc CSFs, totg of them in
+            ! the group of t):
+            !   moves    sum_s Ne d_s (c_s + k_mv)
+            !   products ndb (totc^2 + totg^2 + nj c_t^2 (1 at J+1, 2 at J)) + ndb c_t (totc + totg) at J
+            ! Diagonalizations: per group 8 gn^3 + 2 gn sum mL^2 + 4 sum mL^3 + nj (gn^3 + 2 gn sum m^2
+            ! + 4 sum m^3), per (L_p, S_p) label 2 nbk G + 2 m G + 8 m^3 (G = sum_g gn m_g). The label
+            ! dimensions m_g(L_p, S_p) are counted from the LS terms of the parent l^q and the J
+            ! multiplicities of the other subshells of the group (scaled to gn if the block is incomplete);
+            ! mL = sum over S_p. Rates fitted to per-block timers.
+            ! Memory, in 8-byte words: opf (2 nbk^2), opg ((nop-2) sum gn^2), cb (nbk nlev) and the
+            ! determinants of the block (Ne sum d integers) for the whole block, plus the larger of
+            !   build_fast, per target: x (2 totc ndb), xc (2 totg ndb), xj (c_t ndb nj), sq (totc^2), dt;
+            !   diagonalizations: the group eigenvectors (sum gn^2) and the larger of an LS label space
+            !   (nbk m + 5 m^2 + m nlev) and a group refinement (4 gn^2: sub, its Reshape temporary, tt, bb).
+            ! Times 1.1, plus 96 MiB for the allocator and the LAPACK/BLAS buffers: the resident-size
+            ! increase measured per block (CONF_CSF_COMP=2) was up to 1.12 x the plain sum
+            ! for blocks of several GiB and up to 80 MiB above it for blocks of 100-300 MiB.
+            Integer, Intent(In) :: ib_
+            Real(dp), Intent(Out) :: tc_(3), mem_
+            Real(dp), Parameter :: r_mv = 2.5d-9, k_mv = 80.d0, r_pr = 8.2d-11, r_dg = 1.0d-10
+            Integer :: nbq_, q0_, a_, b_, ns_, no_, ng_, g_, nj_, np_, lp_, qp_, ndb_, sp_, i_, k_, lx_, sx_
+            Integer, Allocatable :: sub_(:), oc_(:,:), gr_(:), c_(:), d_(:), ob_(:), oj_(:), oq_(:)
+            Real(dp), Allocatable :: gn_(:), md_(:,:), lm_(:,:), lg_(:,:), ml_(:)
+            Real(dp) :: mv_, pr_, dg_, totc_, totg_, smv_, tot_, nbk_, gg_, wb_, wl_
+            Logical, Allocatable :: used_(:)
+
+            tc_ = 0.d0
+            mem_ = 0.d0
+            nbq_ = blk_first(ib_+1) - blk_first(ib_)
+            q0_ = blk_first(ib_) - 1
+            Allocate(c_(nbq_), d_(nbq_))
+            Do a_ = 1, nbq_
+                c_(a_) = ndcs(nc_neq(blk_cfg(q0_+a_)))
+                d_(a_) = Ndc(blk_cfg(q0_+a_))
+            End Do
+            nbk_ = Real(Sum(c_), dp)
+            If (nbk_ == 0.d0) Then
+                Deallocate(c_, d_)
+                Return
+            End If
+            Call parent_of(blk_cfg(q0_+1), np_, lp_, qp_)
+            ! subshells of the block and their occupations
+            Allocate(used_(Ns))
+            used_ = .False.
+            Do a_ = 1, nbq_
+                Do i_ = ni_conf(blk_cfg(q0_+a_)), nf_conf(blk_cfg(q0_+a_))
+                    used_(nip(i_)) = .True.
+                End Do
+            End Do
+            ns_ = Count(used_)
+            Allocate(sub_(ns_), oc_(ns_,nbq_), ob_(ns_), oj_(ns_), oq_(ns_))
+            ns_ = 0
+            Do k_ = 1, Ns
+                If (.not. used_(k_)) Cycle
+                ns_ = ns_ + 1
+                sub_(ns_) = k_
+            End Do
+            oc_ = 0
+            Do a_ = 1, nbq_
+                Do i_ = ni_conf(blk_cfg(q0_+a_)), nf_conf(blk_cfg(q0_+a_))
+                    k_ = Findloc(sub_, nip(i_), 1)
+                    oc_(k_,a_) = oc_(k_,a_) + nq(i_)
+                End Do
+            End Do
+            ! subshells outside the parent n l; groups of equal occupations of them
+            no_ = 0
+            Do k_ = 1, ns_
+                If (Nn(sub_(k_)) == np_ .and. Ll(sub_(k_)) == lp_) Cycle
+                no_ = no_ + 1
+                ob_(no_) = k_
+            End Do
+            nj_ = 1 + no_ + Max(no_-1, 0)
+            Allocate(gr_(nbq_))
+            gr_ = 0
+            ng_ = 0
+            Do a_ = 1, nbq_
+                If (gr_(a_) /= 0) Cycle
+                ng_ = ng_ + 1
+                gr_(a_) = ng_
+                Do b_ = a_+1, nbq_
+                    If (gr_(b_) /= 0) Cycle
+                    If (All(oc_(ob_(1:no_),b_) == oc_(ob_(1:no_),a_))) gr_(b_) = ng_
+                End Do
+            End Do
+            Allocate(gn_(ng_))
+            gn_ = 0.d0
+            Do a_ = 1, nbq_
+                gn_(gr_(a_)) = gn_(gr_(a_)) + c_(a_)
+            End Do
+
+            ! one-electron moves and products; wb_ = largest temporaries of build_fast (8-byte words)
+            mv_ = 0.d0
+            pr_ = 0.d0
+            wb_ = 0.d0
+            Do a_ = 1, nbq_
+                totc_ = 0.d0
+                totg_ = 0.d0
+                smv_ = 0.d0
+                Do b_ = 1, nbq_
+                    If (c_(b_) == 0) Cycle
+                    If (Sum(Abs(oc_(:,b_) - oc_(:,a_))) > 2) Cycle
+                    totc_ = totc_ + c_(b_)
+                    If (gr_(b_) == gr_(a_)) totg_ = totg_ + c_(b_)
+                    smv_ = smv_ + Real(Ne,dp) * Real(d_(b_),dp) * (Real(c_(b_),dp) + k_mv)
+                End Do
+                If (totc_ == 0.d0) Cycle
+                Do sp_ = 1, 2
+                    ndb_ = Merge(d_(a_) - c_(a_), d_(a_), sp_ == 1)
+                    If (ndb_ <= 0) Cycle
+                    mv_ = mv_ + smv_
+                    pr_ = pr_ + Real(ndb_,dp) * (totc_**2 + totg_**2 + &
+                          Real(nj_*sp_,dp) * Real(c_(a_),dp)**2)
+                    If (sp_ == 2) pr_ = pr_ + Real(ndb_,dp) * Real(c_(a_),dp) * (totc_ + totg_)
+                    wb_ = Max(wb_, Real(ndb_,dp) * (2.d0*totc_ + 2.d0*Max(totg_,1.d0) + &
+                          Real(Max(c_(a_),1)*Max(nj_,1),dp) + 0.5d0*Real(Ne+1,dp)) + totc_**2)
+                End Do
+            End Do
+
+            ! diagonalizations, from the label dimensions
+            k_ = Min(qp_, 4*lp_+2-qp_)
+            lx_ = lp_ * k_
+            sx_ = k_
+            Allocate(md_(0:lx_,0:sx_), lm_(0:lx_,0:sx_), lg_(0:lx_,0:sx_), ml_(0:lx_))
+            lm_ = 0.d0
+            lg_ = 0.d0
+            dg_ = 0.d0
+            Do g_ = 1, ng_
+                If (gn_(g_) == 0.d0) Cycle
+                a_ = Findloc(gr_, g_, 1)
+                k_ = 0
+                Do i_ = 1, no_
+                    k_ = k_ + 1
+                    oj_(k_) = Jj(sub_(ob_(i_)))
+                    oq_(k_) = oc_(ob_(i_),a_)
+                End Do
+                Call label_dims(lp_, qp_, k_, oj_, oq_, lx_, sx_, md_)
+                tot_ = Sum(md_)
+                If (Abs(tot_ - gn_(g_)) > 0.5d0) Then
+                    If (tot_ > 0.d0) Then
+                        md_ = md_ * (gn_(g_) / tot_)
+                    Else
+                        md_(0,0) = gn_(g_)
+                    End If
+                End If
+                gg_ = gn_(g_)
+                ml_ = Sum(md_, Dim=2)
+                dg_ = dg_ + 8.d0*gg_**3 + 2.d0*gg_*Sum(ml_**2) + 4.d0*Sum(ml_**3) + &
+                      Real(nj_,dp) * (gg_**3 + 2.d0*gg_*Sum(md_**2) + 4.d0*Sum(md_**3))
+                lm_ = lm_ + md_
+                lg_ = lg_ + gg_ * md_
+            End Do
+            dg_ = dg_ + Sum(2.d0*nbk_*lg_ + 2.d0*lm_*lg_ + 8.d0*lm_**3)
+            tc_ = [r_mv*mv_, r_pr*pr_, r_dg*dg_]
+            ! peak memory: kept arrays + the larger of the build and diagonalization temporaries
+            wl_ = Max(Maxval(nbk_*lm_ + 5.d0*lm_**2 + Real(nlev,dp)*lm_), 4.d0*Maxval(gn_)**2) + Sum(gn_**2)
+            mem_ = 1.1d0 * 8.d0 * (2.d0*nbk_**2 + Real(nj_+2,dp)*Sum(gn_**2) + nbk_*Real(nlev,dp) + &
+                   0.5d0*Real(Ne,dp)*Real(Sum(d_),dp) + Max(wb_, wl_)) + 96.d0*2.d0**20
+            Deallocate(c_, d_, used_, sub_, oc_, ob_, oj_, oq_, gr_, gn_, md_, lm_, lg_, ml_)
+        End Subroutine comp_block_cost
+
+        Subroutine label_dims(lp_, qp_, no_, oj_, oq_, lx_, sx_, md_)
+            ! md_(L, 2S): dimension of the (L_p = L, S_p = S) space at J = Mj/2 of the parent l^q coupled
+            ! to the subshells (2j = oj_, occupation oq_): number of l^q terms (L, S) times the number of
+            ! couplings of J_p = |L-S| .. L+S with the J multiplicities of the other subshells
+            Integer, Intent(In) :: lp_, qp_, no_, oj_(:), oq_(:), lx_, sx_
+            Real(dp), Intent(Out) :: md_(0:lx_,0:sx_)
+            Real(dp), Allocatable :: dm_(:), sd_(:,:), t_(:)
+            Integer :: mx_, k_, q_, j2_, m_, mm_, l_, s_, jp_, jo_, c_
+            Real(dp) :: nj_
+            ! M distribution of the other subshells (2M from -mx_ to mx_)
+            mx_ = 0
+            Do k_ = 1, no_
+                If (oq_(k_) > 0 .and. oq_(k_) < oj_(k_)+1) mx_ = mx_ + Min(oq_(k_), oj_(k_)+1-oq_(k_)) * oj_(k_)
+            End Do
+            Allocate(dm_(-mx_:mx_), t_(-mx_:mx_))
+            dm_ = 0.d0
+            dm_(0) = 1.d0
+            Do k_ = 1, no_
+                j2_ = oj_(k_)
+                q_ = Min(oq_(k_), j2_+1-oq_(k_))
+                If (q_ <= 0) Cycle
+                ! distribution of j^q: one m at a time, occupations up to q_
+                Allocate(sd_(0:q_,-q_*j2_:q_*j2_))
+                sd_ = 0.d0
+                sd_(0,0) = 1.d0
+                Do m_ = -j2_, j2_, 2
+                    Do c_ = q_, 1, -1
+                        Do mm_ = q_*j2_, -q_*j2_, -1
+                            If (mm_-m_ < -q_*j2_ .or. mm_-m_ > q_*j2_) Cycle
+                            sd_(c_,mm_) = sd_(c_,mm_) + sd_(c_-1,mm_-m_)
+                        End Do
+                    End Do
+                End Do
+                t_ = 0.d0
+                Do mm_ = -mx_, mx_
+                    If (dm_(mm_) == 0.d0) Cycle
+                    Do m_ = -q_*j2_, q_*j2_
+                        If (sd_(q_,m_) == 0.d0) Cycle
+                        If (Abs(mm_+m_) > mx_) Cycle
+                        t_(mm_+m_) = t_(mm_+m_) + dm_(mm_) * sd_(q_,m_)
+                    End Do
+                End Do
+                dm_ = t_
+                Deallocate(sd_)
+            End Do
+            ! LS terms of the parent (cached per l, q)
+            Call ls_terms(lp_, qp_)
+            md_ = 0.d0
+            Do l_ = 0, lx_
+                Do s_ = 0, sx_
+                    If (ltc(lp_,qp_)%n(l_,s_) == 0.d0) Cycle
+                    nj_ = 0.d0
+                    Do jp_ = Abs(2*l_-s_), 2*l_+s_, 2
+                        Do jo_ = Mod(mx_,2), mx_, 2
+                            If (jo_ < Abs(jp_-Mj) .or. jo_ > jp_+Mj) Cycle
+                            ! multiplicity of J_o: N(M = J_o) - N(M = J_o + 1)
+                            If (jo_+2 <= mx_) Then
+                                nj_ = nj_ + dm_(jo_) - dm_(jo_+2)
+                            Else
+                                nj_ = nj_ + dm_(jo_)
+                            End If
+                        End Do
+                    End Do
+                    md_(l_,s_) = ltc(lp_,qp_)%n(l_,s_) * nj_
+                End Do
+            End Do
+            Deallocate(dm_, t_)
+        End Subroutine label_dims
+
+        Subroutine ls_terms(lp_, qp_)
+            ! ltc(lp_,qp_)%n(L, 2S) = number of LS terms of l^q (q and 4l+2-q alike), from the (M_L, 2M_S)
+            ! distribution of its determinants
+            Integer, Intent(In) :: lp_, qp_
+            Real(dp), Allocatable :: cn_(:,:,:)
+            Integer :: q_, lx_, ml_, ms_, c_, a_, b_
+            If (Allocated(ltc(lp_,qp_)%n)) Return
+            q_ = Min(qp_, 4*lp_+2-qp_)
+            lx_ = lp_ * q_
+            Allocate(cn_(0:q_,-lx_-1:lx_+1,-q_-2:q_+2), ltc(lp_,qp_)%n(0:lx_,0:q_))
+            cn_ = 0.d0
+            cn_(0,0,0) = 1.d0
+            Do ml_ = -lp_, lp_
+                Do ms_ = -1, 1, 2
+                    Do c_ = q_, 1, -1
+                        Do a_ = lx_, -lx_, -1
+                            If (a_-ml_ < -lx_ .or. a_-ml_ > lx_) Cycle
+                            Do b_ = q_, -q_, -1
+                                If (b_-ms_ < -q_ .or. b_-ms_ > q_) Cycle
+                                cn_(c_,a_,b_) = cn_(c_,a_,b_) + cn_(c_-1,a_-ml_,b_-ms_)
+                            End Do
+                        End Do
+                    End Do
+                End Do
+            End Do
+            ltc(lp_,qp_)%n = 0.d0
+            Do a_ = 0, lx_
+                Do b_ = Mod(q_,2), q_, 2
+                    ltc(lp_,qp_)%n(a_,b_) = cn_(q_,a_,b_) - cn_(q_,a_+1,b_) - cn_(q_,a_,b_+2) + cn_(q_,a_+1,b_+2)
+                End Do
+            End Do
+            Deallocate(cn_)
+        End Subroutine ls_terms
+
+        Function fmt_t(x) Result(s)
+            ! "45 s", "8.3 min", "1.2 h", "3.1 d"
+            Real(dp), Intent(In) :: x
+            Character(Len=12) :: s
+            If (x < 59.5d0) Then
+                Write(s,'(I0,A)') Nint(x), ' s'
+            Else If (x < 3600.d0) Then
+                Write(s,'(F0.1,A)') x/60.d0, ' min'
+            Else If (x < 172800.d0) Then
+                Write(s,'(F0.1,A)') x/3600.d0, ' h'
+            Else
+                Write(s,'(F0.1,A)') x/86400.d0, ' d'
+            End If
+        End Function fmt_t
 
         Logical Function shell_open(iconf_, korb)
             ! the n l shell of orbital korb is open in configuration iconf_
@@ -2892,6 +3267,7 @@ Contains
                         End Do
                     End Do
                     ! L_p^2, S_p^2: source pairs of the group of tb (one DSYRK), into the group matrix
+                    Call rss_mark()
                     Deallocate(sq)
                     Allocate(sq(Max(totg,1),Max(totg,1)))
                     Do op_ = 3, 4
@@ -2933,6 +3309,7 @@ Contains
                     End If
                     Call Cpu_time(tx0)
                     tmm = tmm + (tx0 - tx1)
+                    Call rss_mark()
                     Deallocate(x, xc, xj, sq, srcq, soff, coff, prm)
                 End Do
             End Do
