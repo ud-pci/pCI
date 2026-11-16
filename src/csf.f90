@@ -1367,10 +1367,11 @@ Contains
         Write(iu,'(1X,A)') '  has several states of this J, and a, b, ... if several of this J and v;'
         Write(iu,'(1X,A)') '  [X_k] = J of subshells 1..k, from the second open subshell on;'
         Write(iu,'(1X,A)') '  closed subshells carry no labels. conf = configuration number in'
-        Write(iu,'(1X,A)') '  CONF.INP, csf = CSF number within it. # = rank by |coef|.'
+        Write(iu,'(1X,A)') '  CONF.INP, csf = CSF number within it, weight = squared coefficient;'
+        Write(iu,'(1X,A)') '  # = rank by weight.'
         Write(iu,'(1X,79("="))')
-        Write(iu,'(1X,A4,A8,A5,A10,A9,2X,A)') '#', 'conf', 'csf', 'coef', 'weight', 'CSF'
-        strfmt = '(1X,I4,I8,I5,F10.6,F9.6,2X)'
+        Write(iu,'(1X,A4,A8,A5,A9,2X,A)') '#', 'conf', 'csf', 'weight', 'CSF'
+        strfmt = '(1X,I4,I8,I5,F9.6,2X)'
         jmax = Min(Nlv, ncsf)
         nlev = 0
         Do j = 1, jmax
@@ -1410,8 +1411,8 @@ Contains
                 End Do
                 iconf = ilo
                 Call csf_designation(iconf, k-mdcs(iconf), str)
-                Write(pre,strfmt) i, iconf, k-mdcs(iconf), ccs(k), ccs(k)**2
-                Call write_wrapped(iu, pre(1:39), Trim(str))
+                Write(pre,strfmt) i, iconf, k-mdcs(iconf), ccs(k)**2
+                Call write_wrapped(iu, pre(1:29), Trim(str))
             End Do
         End Do
         Write(iu,'(1X,79("="))')
@@ -2192,27 +2193,8 @@ Contains
             Write(*,'(4X,A)') 'WARNING: cannot open CSF.RES; level composition not written'
         Else
             Write(iu,'(/1X,A,I0,A)') 'Level composition in three coupling schemes (up to ', ntop, &
-                ' terms per level)'
-            Write(iu,'(1X,A)') 'parent = the open n l shell of lowest orbital index of each configuration'
-            Write(iu,'(1X,A)') 'jj   : the kCSF=3 CSFs themselves, see the table above'
-            Write(iu,'(1X,A)') 'LS   : total L and S, with the LS term of the parent shell in parentheses'
-            Write(iu,'(1X,A)') 'J1j  : the parent LS coupled to its J_p; the other subshells in orbital'
-            Write(iu,'(1X,A)') '       order, (J_k) and [J of all subshells up to k] as above'
-            Write(iu,'(1X,A)') 'J1j/p: J1j weights summed over the parent term L_p S_p J_p (J_p too);'
-            Write(iu,'(1X,A)') '       the other subshells keep their labels, (J_k) and [..]'
-            Write(iu,'(1X,A)') 'conf : weights of the nonrelativistic configurations (sums over their'
-            Write(iu,'(1X,A)') '       CSFs, skipped blocks included), largest first'
-            ! examples from this run: the leading LS and J1j terms of level 1
-            If (wtop(1,1,1) >= 0.d0) Call write_wrapped(iu, ' e.g. LS : ', Trim(stop_(1,1,1)))
-            If (wtop(1,1,2) >= 0.d0) Call write_wrapped(iu, ' e.g. J1j: ', Trim(stop_(1,1,2)))
-            Write(iu,'(1X,A)') 'Weights within a scheme sum to 1 (checked at the end). purity = largest'
-            Write(iu,'(1X,A)') 'weight of a scheme (jj: the leading CSF above); the scheme with the'
-            Write(iu,'(1X,A)') 'largest purity is marked "->". L, S = effective values from <L^2>,'
-            Write(iu,'(1X,A)') '<S^2>, as in FINAL.RES. Same radial approximation as lsj (KLSJ=1):'
-            Write(iu,'(1X,A)') 'equal radial functions for j = l -+ 1/2. CONF_CSF_COMP=0: no composition.'
-            Write(iu,'(1X,A)') '# = rank of the term within its scheme. The term after L, S in the level'
-            Write(iu,'(1X,A)') 'line is that of FINAL.RES: L and S rounded, 2S+1 odd for integer J and'
-            Write(iu,'(1X,A)') 'even for half-integer J.'
+                ' terms per level;'
+            Write(iu,'(1X,A)') 'legend at the end of the file)'
             Write(iu,'(1X,79("="))')
             Write(iu,'(1X,A5,A3,A10,2X,A)') 'basis', '#', 'weight', 'term'
             Do j = 1, nlev
@@ -2228,7 +2210,7 @@ Contains
                 If (wskip(j) > 1.d-6) Then
                     ! <L^2>, <S^2> miss the skipped blocks
                     Write(iu,'(1X,A,I0,A,ES8.1,A)') 'level ', j, '   L, S incomplete: skipped weight ', wskip(j), &
-                        ' (see the end)'
+                        ' (see below)'
                 Else
                     Write(iu,'(1X,A,I0,A,F10.6,A,F10.6,3X,A)') 'level ', j, '   L =', t(1), '   S =', t(2), &
                         Trim(term_str(2*Nint(t(1)), i, mj))
@@ -2257,6 +2239,28 @@ Contains
             Write(iu,'(1X,A,ES9.2,A,ES9.2)') 'max |sum of weights - 1|: LS ', Maxval(Abs(wsum(1:nlev)-1.d0)), &
                 ',  J1j ', Maxval(Abs(wsum2(1:nlev)-1.d0))
             If (nskip > 0) Call write_skipped(iu)
+            Write(iu,'(1X,79("="))')
+            Write(iu,'(1X,A)') 'Legend of the level composition'
+            Write(iu,'(1X,A)') 'parent = the open n l shell of lowest orbital index of each configuration'
+            Write(iu,'(1X,A)') 'jj   : the kCSF=3 CSFs themselves, see the first table'
+            Write(iu,'(1X,A)') 'LS   : total L and S, with the LS term of the parent shell in parentheses'
+            Write(iu,'(1X,A)') 'J1j  : the parent LS coupled to its J_p; the other subshells in orbital'
+            Write(iu,'(1X,A)') '       order, (J_k) and [J of all subshells up to k] as in the first table'
+            Write(iu,'(1X,A)') 'J1j/p: J1j weights summed over the parent term L_p S_p J_p (J_p too);'
+            Write(iu,'(1X,A)') '       the other subshells keep their labels, (J_k) and [..]'
+            Write(iu,'(1X,A)') 'conf : weights of the nonrelativistic configurations (sums over their'
+            Write(iu,'(1X,A)') '       CSFs, skipped blocks included), largest first'
+            ! examples from this run: the leading LS and J1j terms of level 1
+            If (wtop(1,1,1) >= 0.d0) Call write_wrapped(iu, ' e.g. LS : ', Trim(stop_(1,1,1)))
+            If (wtop(1,1,2) >= 0.d0) Call write_wrapped(iu, ' e.g. J1j: ', Trim(stop_(1,1,2)))
+            Write(iu,'(1X,A)') 'Weights within a scheme sum to 1 (checked in the summary). purity = largest'
+            Write(iu,'(1X,A)') 'weight of a scheme (jj: the leading CSF of the first table); the scheme with'
+            Write(iu,'(1X,A)') 'the largest purity is marked "->". L, S = effective values from <L^2>,'
+            Write(iu,'(1X,A)') '<S^2>, as in FINAL.RES. Same radial approximation as lsj (KLSJ=1):'
+            Write(iu,'(1X,A)') 'equal radial functions for j = l -+ 1/2. CONF_CSF_COMP=0: no composition.'
+            Write(iu,'(1X,A)') '# = rank of the term within its scheme. The term after L, S in the level'
+            Write(iu,'(1X,A)') 'line is that of FINAL.RES: L and S rounded, 2S+1 odd for integer J and'
+            Write(iu,'(1X,A)') 'even for half-integer J.'
             Close(iu)
         End If
         ! two lines of < 80 characters; numbers without padding
