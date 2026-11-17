@@ -149,7 +149,7 @@ Module conf_init
         character(len=10) :: key, key_upper
         character(len=10) :: val
         character(len=80) :: line
-        Character(len=90), Parameter, Dimension(12) :: skeleton = [ Character(len=90) :: &
+        Character(len=90), Parameter, Dimension(13) :: skeleton = [ Character(len=90) :: &
             'Kl=0      # 0=new, 1=continue (CONF.HIJ+JJJ), 2=new+MBPT, 4=memory check', &
             'Kw=0      # 0=do not write CONF.HIJ, 1=write CONF.HIJ',                    &
             'KLSJ=0    # 0=no LSJ in FINAL.RES, 1=write LSJ',                           &
@@ -161,7 +161,8 @@ Module conf_init
             '#KRefresh=# recompute H*b every N Davidson iterations (default 20)',      &
             '#KWeights=# 0=do not write CONF.WGT, 1=write (default 0)',                 &
             '#MaxNd0=  # initial Davidson approximation size (default 3000)',           &
-            '#kCSF=    # 0=dets, 1=CSF J**2 diag, 2=CSF partial J**2, 3=CSF subshell+CG (default 0)']
+            '#kCSF=    # 0=dets, 1=CSF J**2 diag, 2=CSF partial J**2, 3=CSF subshell+CG (default 0)', &
+            '#KHB=     # 0=split H by rows, 1=into blocks for H*v (default 1)']
 
         Open(unit=99, file='ci.in', status='OLD', iostat=err_stat)
         If (err_stat /= 0) Call WriteSkeleton('ci.in', skeleton)
@@ -177,6 +178,7 @@ Module conf_init
         KXIJ = 10
         KRefresh = 20
         MaxNd0 = 3000
+        KHB = 1
 
         Do
             Read(99, '(A)', iostat=err_stat) line
@@ -212,6 +214,8 @@ Module conf_init
                 Read(val, *) MaxNd0
             Case('KCSF')
                 Read(val, *) kCSF
+            Case('KHB')
+                Read(val, *) KHB
             End Select
         End Do
 
@@ -252,8 +256,8 @@ Module conf_init
         Write(11,'(4X,16A1)') name
         Call ReadConfParams
 
-        ! Dimension of ArrB
-        IPlv = 3*Nlv
+        ! Dimension of ArrB: vectors, corrections, previous steps and their H products
+        IPlv = 5*Nlv
 
         Return
     End subroutine ReadConfInp
