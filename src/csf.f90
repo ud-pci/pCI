@@ -18,10 +18,10 @@ Module csf
     Integer, Allocatable :: nip_input(:), nq_input(:)
 
     ! CSF coefficients of all nonequivalent configurations (C in H_CSF = C^T H C), double precision.
-    ! By default one copy per node in an MPI-3 shared-memory window (ccj_allocate); with CONF_CCJ_SHARED=0
-    ! every rank holds its own copy. ccj_bytes_rank is the largest per-rank share over all ranks.
+    ! One copy per node in an MPI-3 shared-memory window (ccj_allocate). ccj_bytes_rank is the largest
+    ! per-rank share over all ranks.
     Real(dp), Pointer, Contiguous :: ccj_module(:) => Null()
-    Logical                       :: ccj_shared = .False., ccj_alloc = .False.
+    Logical                       :: ccj_alloc = .False.
     Type(MPI_Win)                 :: ccj_win
     Type(MPI_Comm)                :: ccj_node_comm
     Integer(Kind=int64)           :: ccj_bytes_rank = 0_int64
@@ -375,7 +375,7 @@ Contains
             nccj = nccj + Int(ndcs(iconf_neq), int64) * ndc_neq(iconf_neq)
         End Do
 
-        ! All ranks: allocate ccj_module (shared window per node, or a private copy per rank);
+        ! All ranks: allocate ccj_module (one shared window per node);
         ! for kCSF=2,3 this was done before solving
         If (.not. direct .and. nccj > 0) Call ccj_allocate(nccj, mype)
 
@@ -389,12 +389,8 @@ Contains
             mem_jbasis = int(nccj, int64) * 8_int64
             Call FormattedMemSize(mem_jbasis, memStr)
             Call FormattedMemSize(ccj_bytes_rank, memStr2)
-            If (ccj_shared) Then
-                strfmt = 'jbasis: ccj_module '//Trim(memStr)//', one copy per node (shared memory); '// &
-                         'largest share per rank '//Trim(memStr2)
-            Else
-                strfmt = 'jbasis: ccj_module memory per core: '//Trim(memStr)//' (CONF_CCJ_SHARED=0: a copy on every rank)'
-            End If
+            strfmt = 'jbasis: ccj_module '//Trim(memStr)//', one copy per node (shared memory); '// &
+                     'largest share per rank '//Trim(memStr2)
             Write( *,'(4X,A)') Trim(strfmt)
             Write(11,'(4X,A)') Trim(strfmt)
         End If
@@ -1484,8 +1480,7 @@ Contains
         ! orbitals), so C^T O^2 C = 2 X^T X + Z^T Z + C^T Z with X = O_{+1} C on the determinants with
         ! 2M = Jm+2 and Z = O_z C. The one-electron elements are those of lsj (pconf plus_l, p0_l, plus_s,
         ! p0_s, copied in lsc_one; j = l + s), with the same radial approximation
-        ! <P_{n l j=l-1/2}|P_{n l j=l+1/2}> = 1. CONF_CSF_COMP=3 builds L^2, S^2, L_p^2, S_p^2 instead from
-        ! all determinant pairs with the two-electron formulas of lsj_det (lsc_term; slow, for checks).
+        ! <P_{n l j=l-1/2}|P_{n l j=l+1/2}> = 1.
         ! The operators are diagonalized one after the other in the eigenspaces of the previous ones;
         ! weights are summed over what remains degenerate (repeated terms with the same labels).
         ! L_p, S_p and the J-type operators conserve the occupations of o_1, o_2, ..., so they are built
@@ -1494,13 +1489,13 @@ Contains
         ! J-type operators per group, after L_p^2, S_p^2.
         ! Eigenvalues must be (2L)(2L+2) etc.: the largest deviation is printed, and so is the largest
         ! one-electron element of a group operator on a move between different groups (must vanish).
-        ! CONF_CSF_COMP=0 switches it off; 2 (and 3) also list the dimension of every LS eigenspace and
-        ! the time per block on stdout ("CSF_COMP LS block nCSF 2L 2S 2Lc 2Sc dim term").
+        ! CONF_CSF_COMP=0 switches it off; 2 also lists the dimension of every LS eigenspace and the time
+        ! per block on stdout ("CSF_COMP LS block nCSF 2L 2S 2Lc 2Sc dim term"): every rank keeps the lines
+        ! of its blocks, and the master prints all of them in block order after the last block (dbg_print).
         ! Terms per level: CONF_CSF_NTOP (default 5). Frees class_lab.
         ! Collective: the blocks are shared among the ranks (largest estimated cost first, to the least
-        ! loaded rank); the master gathers the results and writes CSF.RES. The workers need ccj_module,
-        ! so with CONF_CCJ_SHARED=0 (private copies, freed on the workers after FormH) the master does
-        ! all blocks alone.
+        ! loaded rank); the master gathers the results and writes CSF.RES. The workers read ccj_module
+        ! from the shared window of their node.
         ! Before the blocks start, comp_block_cost estimates the time (one core, x f_node) and the peak
         ! memory of every block. Memory: a block whose estimate exceeds 90% of CONF_MAX_BYTES_PER_CPU
         ! minus the largest resident size of any rank (H, Davidson arrays and ccj are still allocated)
@@ -1537,15 +1532,14 @@ Contains
         Type(t_lt), Allocatable :: ltc(:,:)
 
         External :: DSYEV, DGEMM, DSYRK
-        Integer, Parameter :: nch = 256, lstr = 200
-        Integer :: icomp_on, nlev, j, i, k, ios, iu, idum, ntop, ib, nblk, nbk, a, b, ic, jc, ia
-        Integer :: iconf, jconf, ndi, ndj, nci, ncj, n, n0, n1e, ncfg, op, mxsh, nsh, nmax_blk
+        Integer, Parameter :: lstr = 200
+        Integer :: icomp_on, nlev, j, i, k, ios, iu, idum, ntop, ib, nblk, nbk, a, b, ic, ia
+        Integer :: iconf, n, ncfg, op, mxsh, nsh, nmax_blk
         Integer :: n_par, l_par, q_par, g, ihead, nop, no, ngrp
         Integer, Allocatable :: sgn_n(:,:), sgn_q(:,:), nsg(:), ord(:), blk_first(:), blk_cfg(:), cfg_off(:)
         Integer, Allocatable :: csf_cfg(:), csf_ic(:), obo(:), otype(:), gcf(:), gs(:), gn(:), gfc(:), goff(:)
         Integer(Kind=int64), Allocatable :: hsh(:)
-        Integer, Allocatable :: idet1(:), idet2(:)
-        Real(dp), Allocatable :: cc(:,:), opf(:,:,:), opg(:,:), cb(:,:), y(:,:,:), aij(:,:,:), w1(:), wpar(:), wst(:,:)
+        Real(dp), Allocatable :: cc(:,:), opf(:,:,:), opg(:,:), cb(:,:), wpar(:), wst(:,:)
         Real(dp), Allocatable :: pll(:,:), p0l(:,:), pls(:,:), p0s(:,:), wtop(:,:,:), wsum(:), wsum2(:), xl(:), xs(:), jjp(:)
         Real(type_real), Allocatable :: ccs(:)
         Real(type_real) :: ek, xj
@@ -1572,6 +1566,14 @@ Contains
         Real(dp), Allocatable :: red(:), red2(:), wall(:)
         Character(Len=lstr), Allocatable :: sall(:,:,:,:)
         Character(Len=5), Parameter :: sname(3) = ['LS   ', 'J1j  ', 'J1j/p']
+        ! CONF_CSF_COMP=2: debug lines of the blocks of this rank, newline-separated in dbuf(1:ndbuf);
+        ! segment k holds the lines of block seg_ib(k) and ends at seg_end(k)
+        Character(Len=512) :: dstr
+        Character(Len=:), Allocatable :: dbuf
+        Integer(Kind=int64) :: ndbuf
+        Integer :: nseg
+        Integer, Allocatable :: seg_ib(:)
+        Integer(Kind=int64), Allocatable :: seg_end(:)
 
         If (Allocated(class_lab)) Deallocate(class_lab)
         par = npes > 1
@@ -1591,9 +1593,6 @@ Contains
             Call MPI_Bcast(ttot_comp, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
         End If
         If (icomp_on <= 0) Return
-        ! the workers can take part only if they still have ccj_module (shared window)
-        If (par) par = ccj_shared
-        If (.not. par .and. mype /= 0) Return
         Call Cpu_time(tstart)
 
         ! level vectors in the CSF basis
@@ -1647,7 +1646,7 @@ Contains
         End If
 
         ! one-electron matrix elements of l+, l0, s+, s0 between the one-electron states (as in lsj)
-        Allocate(pll(Nst,Nst), p0l(Nst,Nst), pls(Nst,Nst), p0s(Nst,Nst), w1(Nst), wpar(Nst))
+        Allocate(pll(Nst,Nst), p0l(Nst,Nst), pls(Nst,Nst), p0s(Nst,Nst), wpar(Nst))
         Do i = 1, Nst
             Do k = 1, Nst
                 pll(i,k) = lsc_one(1, i, k)
@@ -1656,7 +1655,6 @@ Contains
                 p0s(i,k) = lsc_one(4, i, k)
             End Do
         End Do
-        w1 = 1.d0
 
         ! nonrelativistic signature of every configuration with CSFs: (n, l, occupation) per n l shell,
         ! in the order of first appearance in the shell list
@@ -1813,7 +1811,9 @@ Contains
         devmax = 0.d0
         leakmax = 0.d0
         nmax_blk = 0
-        Allocate(idet1(Ne), idet2(Ne))
+        ndbuf = 0
+        nseg = 0
+        If (icomp_on >= 2) Allocate(seg_ib(nblk), seg_end(nblk))
 
         Do ib = 1, nblk
             ! CSFs of the block
@@ -1957,67 +1957,6 @@ Contains
             tmv = 0.d0
             tmm = 0.d0
             Call build_fast()
-            If (icomp_on >= 3) Then
-            ! CONF_CSF_COMP=3: L^2, S^2, L_p^2, S_p^2 again from all determinant pairs (lsj_det formulas)
-            Do a = blk_first(ib), blk_first(ib+1)-1
-                iconf = blk_cfg(a)
-                ndi = Ndc(iconf)
-                nci = ndcs(nc_neq(iconf))
-                If (nci == 0) Cycle
-                Do b = a, blk_first(ib+1)-1
-                    jconf = blk_cfg(b)
-                    ndj = Ndc(jconf)
-                    ncj = ndcs(nc_neq(jconf))
-                    If (ncj == 0) Cycle
-                    Allocate(aij(nci,ncj,4), y(nch,ncj,4))
-                    aij = 0.d0
-                    Do n0 = 1, ndi, nch
-                        n1e = Min(ndi, n0+nch-1)
-                        y = 0.d0
-                        Do n = n0, n1e
-                            idet1 = dl(a)%d(:,n)
-                            Do k = 1, ndj
-                                idet2 = dl(b)%d(:,k)
-                                Call lsc_det(idet1, idet2, t)
-                                Do op = 1, 4
-                                    If (t(op) == 0.d0) Cycle
-                                    Do jc = 1, ncj
-                                        y(n-n0+1,jc,op) = y(n-n0+1,jc,op) + t(op) * &
-                                            ccj_module(iplace_cj(nc_neq(jconf)) + k + (jc-1)*ndj)
-                                    End Do
-                                End Do
-                            End Do
-                        End Do
-                        Do op = 1, 4
-                            Call DGEMM('T', 'N', nci, ncj, n1e-n0+1, 1.d0, &
-                                       ccj_module(iplace_cj(nc_neq(iconf))+n0), ndi, y(1,1,op), nch, &
-                                       1.d0, aij(1,1,op), nci)
-                        End Do
-                    End Do
-                    Do op = 1, 2
-                        opf(cfg_off(a)+1:cfg_off(a)+nci, cfg_off(b)+1:cfg_off(b)+ncj, op) = aij(:,:,op)
-                        If (b /= a) opf(cfg_off(b)+1:cfg_off(b)+ncj, cfg_off(a)+1:cfg_off(a)+nci, op) = &
-                            Transpose(aij(:,:,op))
-                    End Do
-                    Do op = 3, 4
-                        If (gcf(a) == gcf(b)) Then
-                            g = gcf(a)
-                            Do jc = 1, ncj
-                                Do ia = 1, nci
-                                    opg(goff(g) + cfg_off(a)-gs(g) + ia + (cfg_off(b)-gs(g)+jc-1)*gn(g), op) = &
-                                        aij(ia,jc,op)
-                                    opg(goff(g) + cfg_off(b)-gs(g) + jc + (cfg_off(a)-gs(g)+ia-1)*gn(g), op) = &
-                                        aij(ia,jc,op)
-                                End Do
-                            End Do
-                        Else
-                            leakmax = Max(leakmax, Maxval(Abs(aij(:,:,op))))
-                        End If
-                    End Do
-                    Deallocate(aij, y)
-                End Do
-            End Do
-            End If
 
             Call Cpu_time(tb1)
             ! ---- per group: L_p^2, S_p^2 (shared by LS and J1j)
@@ -2074,8 +2013,11 @@ Contains
                             wk(:,ik) = 0.d0
                         End If
                         wk(:,ik) = wk(:,ik) + wv
-                        If (icomp_on >= 2) Write(*,'(A,I0,4(1X,I0),99(1X,I0))') 'CSF_COMP J1j ', ib, gv(gg)%ln(cl), &
-                            l_par, q_par, no, (Ll(obo(k)), Jj(obo(k)), okg(k), k=1,no), gv(gg)%lb(3:nop,cl)
+                        If (icomp_on >= 2) Then
+                            Write(dstr,'(A,I0,4(1X,I0),99(1X,I0))') 'CSF_COMP J1j ', ib, gv(gg)%ln(cl), &
+                                l_par, q_par, no, (Ll(obo(k)), Jj(obo(k)), okg(k), k=1,no), gv(gg)%lb(3:nop,cl)
+                            Call dbg_line(dstr)
+                        End If
                     End Do
                     Do ik = 1, nk
                         Call add_w(3, wk(:,ik), keys(ik), 0, 0)
@@ -2085,20 +2027,23 @@ Contains
                 Deallocate(wv)
             End Block
             Call Cpu_time(tb2)
-            If (icomp_on >= 2) Write(*,'(A,I0,A,I0,A,I0,A,I0,A,F9.2,A,F8.2,A,F8.2,A,F9.2,A)') 'CSF_COMP block ', ib, ': ', &
-                blk_first(ib+1)-blk_first(ib), ' configurations, ', nbk, ' CSFs, ', ngrp, &
-                ' groups; operators ', tb1-tb0, ' s (moves ', tmv, ', products ', tmm, &
-                '), diagonalization and weights ', tb2-tb1, ' s'
             If (icomp_on >= 2) Then
+                Write(dstr,'(A,I0,A,I0,A,I0,A,I0,A,F9.2,A,F8.2,A,F8.2,A,F9.2,A)') 'CSF_COMP block ', ib, ': ', &
+                    blk_first(ib+1)-blk_first(ib), ' configurations, ', nbk, ' CSFs, ', ngrp, &
+                    ' groups; operators ', tb1-tb0, ' s (moves ', tmv, ', products ', tmm, &
+                    '), diagonalization and weights ', tb2-tb1, ' s'
+                Call dbg_line(dstr)
                 Call FormattedMemSize(Int(blk_mem(ib), int64), memS1)
                 Call FormattedMemSize(rss_pk - rss_b0, memS2)
-                Write(*,'(A,I0,A,F9.2,A,F9.2,A,F9.2,A)') 'CSF_COMP estimate ', ib, ': moves ', &
+                Write(dstr,'(A,I0,A,F9.2,A,F9.2,A,F9.2,A)') 'CSF_COMP estimate ', ib, ': moves ', &
                     blk_tc(1,ib), ', products ', blk_tc(2,ib), ', diagonalization ', blk_tc(3,ib), &
                     ' s (one core, no node factor); memory '//Trim(memS1)//', measured (RSS) '//Trim(memS2)
+                Call dbg_line(dstr)
             End If
             Deallocate(opf, opg, gv, cb, gs, gn, gfc, goff, gcf, cfg_off, csf_cfg, csf_ic, dl, obo, otype, wst)
         End Do
         Call Cpu_time(tend)
+        If (icomp_on >= 2) Call dbg_print()
         ! weight of the skipped blocks (memory or time) in every level (master)
         Allocate(wskip(nlev))
         wskip = 0.d0
@@ -2280,8 +2225,8 @@ Contains
         If (mem_budget < 0) Write(*,'(4X,A)') 'csf_composition: CONF_MAX_BYTES_PER_CPU not set, no memory check'
         End If
 
-        Deallocate(cc, jjp, pll, p0l, pls, p0s, w1, wpar, sgn_n, sgn_q, nsg, hsh, ord, blk_first, blk_cfg, own)
-        Deallocate(wtop, stop_, wsum, wsum2, xl, xs, idet1, idet2, blk_skip, wskip, blk_tc, blk_t, blk_tskip, blk_mem)
+        Deallocate(cc, jjp, pll, p0l, pls, p0s, wpar, sgn_n, sgn_q, nsg, hsh, ord, blk_first, blk_cfg, own)
+        Deallocate(wtop, stop_, wsum, wsum2, xl, xs, blk_skip, wskip, blk_tc, blk_t, blk_tskip, blk_mem)
         If (Allocated(wblk)) Deallocate(wblk)
 
     Contains
@@ -2624,8 +2569,11 @@ Contains
                     Deallocate(z)
                     Call ls_string(ihead, qlb(1:4,cl), str)
                     Call add_w(1, wv, str, qlb(1,cl), qlb(2,cl))
-                    If (icomp_on >= 2) Write(*,'(A,I0,1X,I0,5(1X,I0),2X,A)') 'CSF_COMP LS ', ib, nbk, &
-                        qlb(1:4,cl), qln(cl), Trim(str)
+                    If (icomp_on >= 2) Then
+                        Write(dstr,'(A,I0,1X,I0,5(1X,I0),2X,A)') 'CSF_COMP LS ', ib, nbk, &
+                            qlb(1:4,cl), qln(cl), Trim(str)
+                        Call dbg_line(dstr)
+                    End If
                 End Do
                 Call rss_mark()
                 Deallocate(tm, ml, yw, q, qst, qln, qlb)
@@ -2673,6 +2621,119 @@ Contains
             ! CONF_CSF_COMP=2: largest resident size inside the current block
             If (icomp_on >= 2) rss_pk = Max(rss_pk, rss_bytes())
         End Subroutine rss_mark
+
+        Subroutine dbg_line(s)
+            ! CONF_CSF_COMP=2: keep one debug line of block ib for dbg_print
+            Character(Len=*), Intent(In) :: s
+            Character(Len=:), Allocatable :: tmp
+            Integer(Kind=int64) :: ls
+            ls = Len_trim(s) + 1
+            If (.not. Allocated(dbuf)) Allocate(Character(Len=65536) :: dbuf)
+            If (ndbuf + ls > Len(dbuf, int64)) Then
+                Allocate(Character(Len=2*Len(dbuf, int64)+ls) :: tmp)
+                tmp(1:ndbuf) = dbuf(1:ndbuf)
+                Call Move_alloc(tmp, dbuf)
+            End If
+            dbuf(ndbuf+1:ndbuf+ls) = s(1:ls-1)//Achar(10)
+            ndbuf = ndbuf + ls
+            If (nseg == 0) Then
+                nseg = 1
+            Else If (seg_ib(nseg) /= ib) Then
+                nseg = nseg + 1
+            End If
+            seg_ib(nseg) = ib
+            seg_end(nseg) = ndbuf
+        End Subroutine dbg_line
+
+        Subroutine dbg_print()
+            ! CONF_CSF_COMP=2 (collective): the master gathers the debug lines of all ranks and prints them
+            ! in block order (a block belongs to one rank, so its lines are one segment there)
+            Integer :: r_, s_, k_, nl_, p_, q_
+            Integer(Kind=int64) :: tot
+            Integer, Allocatable :: lens(:), nsgr(:), displ(:), sdispl(:), aib(:), aend(:), bst(:), ben(:)
+            Character(Len=:), Allocatable :: abuf
+            If (.not. Allocated(dbuf)) Allocate(Character(Len=1) :: dbuf)
+            tot = ndbuf
+            If (par) Call MPI_Allreduce(ndbuf, tot, 1, MPI_INTEGER8, MPI_SUM, MPI_COMM_WORLD, ierr)
+            If (tot > Huge(0)) Then
+                If (mype == 0) Write(*,'(A,I0,A)') 'CSF_COMP: debug lines not printed (', tot, ' bytes, above 2 GiB)'
+                Deallocate(dbuf, seg_ib, seg_end)
+                Return
+            End If
+            nl_ = Int(ndbuf)
+            If (mype == 0) Then
+                Allocate(lens(0:npes-1), nsgr(0:npes-1), displ(0:npes-1), sdispl(0:npes-1))
+            Else
+                Allocate(lens(1), nsgr(1), displ(1), sdispl(1))
+            End If
+            If (par) Then
+                Call MPI_Gather(nl_, 1, MPI_INTEGER, lens, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
+                Call MPI_Gather(nseg, 1, MPI_INTEGER, nsgr, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
+            Else
+                lens(0) = nl_
+                nsgr(0) = nseg
+            End If
+            If (mype == 0) Then
+                displ(0) = 0
+                sdispl(0) = 0
+                Do r_ = 1, npes-1
+                    displ(r_) = displ(r_-1) + lens(r_-1)
+                    sdispl(r_) = sdispl(r_-1) + nsgr(r_-1)
+                End Do
+                Allocate(Character(Len=Max(Int(tot),1)) :: abuf)
+                Allocate(aib(Max(Sum(nsgr),1)), aend(Max(Sum(nsgr),1)))
+            Else
+                Allocate(Character(Len=1) :: abuf)
+                Allocate(aib(1), aend(1))
+            End If
+            ! segment ends as default integers (offsets < 2 GiB after the check above)
+            Block
+                Integer :: sendd(Max(nseg,1))
+                sendd = 0
+                If (nseg > 0) sendd(1:nseg) = Int(seg_end(1:nseg))
+                If (par) Then
+                    Call MPI_Gatherv(dbuf, nl_, MPI_CHARACTER, abuf, lens, displ, MPI_CHARACTER, 0, &
+                                     MPI_COMM_WORLD, ierr)
+                    Call MPI_Gatherv(seg_ib, nseg, MPI_INTEGER, aib, nsgr, sdispl, MPI_INTEGER, 0, &
+                                     MPI_COMM_WORLD, ierr)
+                    Call MPI_Gatherv(sendd, nseg, MPI_INTEGER, aend, nsgr, sdispl, MPI_INTEGER, 0, &
+                                     MPI_COMM_WORLD, ierr)
+                Else
+                    If (nl_ > 0) abuf(1:nl_) = dbuf(1:nl_)
+                    If (nseg > 0) aib(1:nseg) = seg_ib(1:nseg)
+                    If (nseg > 0) aend(1:nseg) = sendd(1:nseg)
+                End If
+            End Block
+            If (mype == 0) Then
+                ! start and end of every block in abuf
+                Allocate(bst(nblk), ben(nblk))
+                bst = 0
+                ben = 0
+                Do r_ = 0, npes-1
+                    Do s_ = 1, nsgr(r_)
+                        k_ = sdispl(r_) + s_
+                        If (s_ == 1) Then
+                            bst(aib(k_)) = displ(r_) + 1
+                        Else
+                            bst(aib(k_)) = displ(r_) + aend(k_-1) + 1
+                        End If
+                        ben(aib(k_)) = displ(r_) + aend(k_)
+                    End Do
+                End Do
+                Do k_ = 1, nblk
+                    p_ = bst(k_)
+                    Do While (p_ > 0 .and. p_ <= ben(k_))
+                        q_ = Index(abuf(p_:ben(k_)), Achar(10))
+                        If (q_ == 0) q_ = ben(k_) - p_ + 2
+                        q_ = p_ + q_ - 1
+                        Write(*,'(A)') abuf(p_:q_-1)
+                        p_ = q_ + 1
+                    End Do
+                End Do
+                Deallocate(bst, ben)
+            End If
+            Deallocate(dbuf, seg_ib, seg_end, lens, nsgr, displ, sdispl, abuf, aib, aend)
+        End Subroutine dbg_print
 
         Subroutine parent_of(iconf_, np_, lp_, qp_)
             ! parent shell of configuration iconf_: the open n l shell of lowest orbital index (else the
@@ -3544,82 +3605,6 @@ Contains
             Deallocate(idet)
         End Subroutine conf_dets
 
-        Subroutine lsc_det(id1, id2, tt)
-            ! 4L^2, 4S^2, 4L_c^2, 4S_c^2 between two determinants (lsj_det of pconf with a shell mask)
-            Integer, Allocatable, Intent(InOut) :: id1(:), id2(:)
-            Real(dp), Intent(Out) :: tt(4)
-            Integer :: is, nf, i1, j1, i2, j2
-            tt = 0.d0
-            Call Rspq(id1, id2, is, nf, i1, j1, i2, j2)
-            If (nf > 2) Return
-            Call lsc_term(id1, is, nf, i1, j1, i2, j2, w1, tt(1), tt(2))
-            If (Any(wpar(id1(1:Ne)) > 0.d0) .or. Any(wpar(id2(1:Ne)) > 0.d0)) &
-                Call lsc_term(id1, is, nf, i1, j1, i2, j2, wpar, tt(3), tt(4))
-        End Subroutine lsc_det
-
-        Subroutine lsc_term(id1, is, nf, i1, j1, i2, j2, wm, tl, ts)
-            ! formulas of lsj_det; electron (state) ia contributes with weight wm(ia) (0 or 1)
-            Integer, Intent(In) :: id1(:), is, nf, i1, j1, i2, j2
-            Real(dp), Intent(In) :: wm(:)
-            Real(dp), Intent(Out) :: tl, ts
-            Integer :: iq, jq, ia_, ib_, ic_, id_, la
-            Real(dp) :: w
-            tl = 0.d0
-            ts = 0.d0
-            If (nf == 0) Then
-                Do iq = 1, Ne
-                    ia_ = id1(iq)
-                    If (wm(ia_) == 0.d0) Cycle
-                    la = Ll(Nh(ia_))
-                    ts = ts + 0.75d0
-                    tl = tl + la*(la+1)
-                    Do jq = iq+1, Ne
-                        ib_ = id1(jq)
-                        If (wm(ib_) == 0.d0) Cycle
-                        ts = ts + 2*(p0s(ia_,ia_)*p0s(ib_,ib_) - p0s(ia_,ib_)**2)
-                        ts = ts - 2*(pls(ia_,ib_)**2 + pls(ib_,ia_)**2)
-                        tl = tl + 2*(p0l(ia_,ia_)*p0l(ib_,ib_) - p0l(ia_,ib_)**2)
-                        tl = tl - 2*(pll(ia_,ib_)**2 + pll(ib_,ia_)**2)
-                    End Do
-                End Do
-            Else If (nf == 1) Then
-                ia_ = i2
-                ib_ = j2
-                If (Nn(Nh(ia_)) == Nn(Nh(ib_)) .and. wm(ia_)*wm(ib_) /= 0.d0) Then
-                    Do iq = 1, Ne
-                        ic_ = id1(iq)
-                        If (ic_ == i2) Cycle
-                        If (wm(ic_) == 0.d0) Cycle
-                        ts = ts + 2*(p0s(ia_,ib_)*p0s(ic_,ic_) - p0s(ia_,ic_)*p0s(ib_,ic_))
-                        ts = ts - 2*(pls(ia_,ic_)*pls(ib_,ic_) + pls(ic_,ia_)*pls(ic_,ib_))
-                        tl = tl + 2*(p0l(ia_,ib_)*p0l(ic_,ic_) - p0l(ia_,ic_)*p0l(ib_,ic_))
-                        tl = tl - 2*(pll(ia_,ic_)*pll(ib_,ic_) + pll(ic_,ia_)*pll(ic_,ib_))
-                    End Do
-                    ts = ts*is
-                    tl = tl*is
-                End If
-            Else If (nf == 2) Then
-                ia_ = i1
-                ic_ = j1
-                ib_ = i2
-                id_ = j2
-                w = wm(ia_)*wm(ib_)*wm(ic_)*wm(id_)
-                If (w /= 0.d0 .and. ((Nn(Nh(ia_)) == Nn(Nh(ic_)) .and. Nn(Nh(ib_)) == Nn(Nh(id_))) .or. &
-                    (Nn(Nh(ia_)) == Nn(Nh(id_)) .and. Nn(Nh(ib_)) == Nn(Nh(ic_))))) Then
-                    ts = 2*(p0s(ia_,ic_)*p0s(id_,ib_) - p0s(ia_,id_)*p0s(ic_,ib_))
-                    ts = ts + 2*(pls(ia_,ic_)*pls(id_,ib_) + pls(ic_,ia_)*pls(ib_,id_) - &
-                         pls(ia_,id_)*pls(ic_,ib_) - pls(id_,ia_)*pls(ib_,ic_))
-                    tl = 2*(p0l(ia_,ic_)*p0l(id_,ib_) - p0l(ia_,id_)*p0l(ic_,ib_))
-                    tl = tl + 2*(pll(ia_,ic_)*pll(id_,ib_) + pll(ic_,ia_)*pll(ib_,id_) - &
-                         pll(ia_,id_)*pll(ic_,ib_) - pll(id_,ia_)*pll(ib_,ic_))
-                    ts = ts*is
-                    tl = tl*is
-                End If
-            End If
-            ts = ts*4
-            tl = tl*4
-        End Subroutine lsc_term
-
     End Subroutine csf_composition
 
     Real(dp) Function lsc_one(iop, ia, ib)
@@ -4249,11 +4234,6 @@ Contains
         deallocate(buf)
         deallocate(zzc)
         If (Allocated(zz_a)) Deallocate(zz_a, zz_b, zz_h, zz_pj)
-        ! Private copies (CONF_CCJ_SHARED=0) are needed after FormH only by the master (unsym)
-        If (.not. ccj_shared .and. mype /= 0 .and. ccj_alloc) Then
-            Deallocate(ccj_module)
-            ccj_alloc = .False.
-        End If
 
         If (mype == 0) Then
             Call stopTimer(stot, timeStr)
@@ -5112,13 +5092,12 @@ Contains
     End Subroutine unsym
 
     Subroutine ccj_allocate(nccj, mype)
-        ! Allocates ccj_module(nccj) on all ranks (collective). By default it is one MPI-3 shared-memory
-        ! window per node: the lowest rank of the node holds the array and the other ranks of the node read
-        ! it directly. CONF_CCJ_SHARED=0 gives every rank a private copy instead. Sets ccj_bytes_rank, the
-        ! largest per-rank share of ccj over all ranks (a node with few ranks carries a larger share).
+        ! Allocates ccj_module(nccj) on all ranks (collective) as one MPI-3 shared-memory window per node:
+        ! the lowest rank of the node holds the array and the other ranks of the node read it directly.
+        ! Sets ccj_bytes_rank, the largest per-rank share of ccj over all ranks (a node with few ranks
+        ! carries a larger share).
         Use mpi_f08
         Use, Intrinsic :: iso_c_binding, Only : c_ptr, c_f_pointer
-        Use env_var, Only : GetEnvLogical
         Implicit None
         Integer(Kind=int64), Intent(In) :: nccj
         Integer, Intent(In) :: mype
@@ -5127,34 +5106,25 @@ Contains
         Integer(Kind=int64) :: share
         Type(c_ptr) :: baseptr
 
-        ! read on the master and broadcast: every rank must take the same branch, because the shared branch
-        ! is collective (a rank on another node may not inherit the variable from mpirun)
-        If (mype == 0) ccj_shared = GetEnvLogical('CONF_CCJ_SHARED', .true.)
-        Call MPI_Bcast(ccj_shared, 1, MPI_LOGICAL, 0, MPI_COMM_WORLD, ierr)
-        If (ccj_shared) Then
-            Call MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, mype, MPI_INFO_NULL, ccj_node_comm, ierr)
-            Call MPI_Comm_rank(ccj_node_comm, node_rank, ierr)
-            Call MPI_Comm_size(ccj_node_comm, node_size, ierr)
-            wsize = 0_MPI_ADDRESS_KIND
-            If (node_rank == 0) wsize = Int(nccj, MPI_ADDRESS_KIND) * 8_MPI_ADDRESS_KIND
-            Call MPI_Win_allocate_shared(wsize, 8, MPI_INFO_NULL, ccj_node_comm, baseptr, ccj_win, ierr)
-            ! every rank of the node addresses the segment of node rank 0
-            Call MPI_Win_shared_query(ccj_win, 0, wsize, disp_unit, baseptr, ierr)
-            Call c_f_pointer(baseptr, ccj_module, [nccj])
-            ! passive-target epoch for load/store access, synchronized by MPI_Win_sync + barrier
-            Call MPI_Win_lock_all(MPI_MODE_NOCHECK, ccj_win, ierr)
-            share = (Int(nccj, int64) * 8_int64 + node_size - 1) / node_size
-        Else
-            Allocate(ccj_module(nccj))
-            share = Int(nccj, int64) * 8_int64
-        End If
+        Call MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, mype, MPI_INFO_NULL, ccj_node_comm, ierr)
+        Call MPI_Comm_rank(ccj_node_comm, node_rank, ierr)
+        Call MPI_Comm_size(ccj_node_comm, node_size, ierr)
+        wsize = 0_MPI_ADDRESS_KIND
+        If (node_rank == 0) wsize = Int(nccj, MPI_ADDRESS_KIND) * 8_MPI_ADDRESS_KIND
+        Call MPI_Win_allocate_shared(wsize, 8, MPI_INFO_NULL, ccj_node_comm, baseptr, ccj_win, ierr)
+        ! every rank of the node addresses the segment of node rank 0
+        Call MPI_Win_shared_query(ccj_win, 0, wsize, disp_unit, baseptr, ierr)
+        Call c_f_pointer(baseptr, ccj_module, [nccj])
+        ! passive-target epoch for load/store access, synchronized by MPI_Win_sync + barrier
+        Call MPI_Win_lock_all(MPI_MODE_NOCHECK, ccj_win, ierr)
+        share = (Int(nccj, int64) * 8_int64 + node_size - 1) / node_size
         ccj_alloc = .True.
         Call MPI_Allreduce(share, ccj_bytes_rank, 1, MPI_INTEGER8, MPI_MAX, MPI_COMM_WORLD, ierr)
     End Subroutine ccj_allocate
 
     Subroutine ccj_distribute(nccj, mype)
-        ! Copies ccj_module, filled on world rank 0, to every node (shared window: broadcast among the
-        ! lowest ranks of the nodes) or to every rank (private copies). Collective on all ranks.
+        ! Copies ccj_module, filled on world rank 0, to every node: broadcast among the lowest ranks of
+        ! the nodes into their shared windows. Collective on all ranks.
         Use mpi_f08
         Use mpi_utils, Only : BroadcastD_dp
         Implicit None
@@ -5163,23 +5133,19 @@ Contains
         Integer :: node_rank, color, ierr
         Type(MPI_Comm) :: leader_comm
 
-        If (ccj_shared) Then
-            Call MPI_Comm_rank(ccj_node_comm, node_rank, ierr)
-            color = MPI_UNDEFINED
-            If (node_rank == 0) color = 0
-            ! world rank 0 is node rank 0 of its node and rank 0 of leader_comm (key = world rank)
-            Call MPI_Comm_split(MPI_COMM_WORLD, color, mype, leader_comm, ierr)
-            If (node_rank == 0) Then
-                Call BroadcastD_dp(ccj_module, Int(nccj, int64), 0, MPI_DOUBLE_PRECISION, 0, leader_comm, ierr)
-                Call MPI_Comm_free(leader_comm, ierr)
-            End If
-            ! make the node leader's stores visible to the other ranks of the node
-            Call MPI_Win_sync(ccj_win, ierr)
-            Call MPI_Barrier(ccj_node_comm, ierr)
-            Call MPI_Win_sync(ccj_win, ierr)
-        Else
-            Call BroadcastD_dp(ccj_module, Int(nccj, int64), 0, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, ierr)
+        Call MPI_Comm_rank(ccj_node_comm, node_rank, ierr)
+        color = MPI_UNDEFINED
+        If (node_rank == 0) color = 0
+        ! world rank 0 is node rank 0 of its node and rank 0 of leader_comm (key = world rank)
+        Call MPI_Comm_split(MPI_COMM_WORLD, color, mype, leader_comm, ierr)
+        If (node_rank == 0) Then
+            Call BroadcastD_dp(ccj_module, Int(nccj, int64), 0, MPI_DOUBLE_PRECISION, 0, leader_comm, ierr)
+            Call MPI_Comm_free(leader_comm, ierr)
         End If
+        ! make the node leader's stores visible to the other ranks of the node
+        Call MPI_Win_sync(ccj_win, ierr)
+        Call MPI_Barrier(ccj_node_comm, ierr)
+        Call MPI_Win_sync(ccj_win, ierr)
     End Subroutine ccj_distribute
 
     Subroutine ccj_free
@@ -5189,18 +5155,13 @@ Contains
         Implicit None
         Integer :: ierr
 
-        If (ccj_shared) Then
-            If (ccj_alloc) Then
-                Call MPI_Win_unlock_all(ccj_win, ierr)
-                Call MPI_Win_free(ccj_win, ierr)
-                Call MPI_Comm_free(ccj_node_comm, ierr)
-            End If
-            ccj_module => Null()
-        Else
-            If (ccj_alloc) Deallocate(ccj_module)
+        If (ccj_alloc) Then
+            Call MPI_Win_unlock_all(ccj_win, ierr)
+            Call MPI_Win_free(ccj_win, ierr)
+            Call MPI_Comm_free(ccj_node_comm, ierr)
         End If
+        ccj_module => Null()
         ccj_alloc = .False.
-        ccj_shared = .False.
     End Subroutine ccj_free
 
     Subroutine restore_det_order

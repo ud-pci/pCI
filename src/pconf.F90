@@ -1143,7 +1143,7 @@ Contains
 
         Call calcMemFormHArrays
         If (kCSF > 0) Then
-            ! ccj_bytes_rank: the largest per-rank share of the CSF coefficients (shared per node by default)
+            ! ccj_bytes_rank: the largest per-rank share of the CSF coefficients (one copy per node, in MPI shared memory)
             Call FormattedMemSize(memFormH + ccj_bytes_rank, memStr)
         Else
             Call FormattedMemSize(memFormH, memStr)
