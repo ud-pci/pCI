@@ -74,7 +74,7 @@ Program pconf
     Integer   :: n, i, ierr, mype, npes, mpierr, threadLevel
     Integer :: ncsf, max_ndcs, nbas
     Integer(kind=int64) :: nccj   ! number of CSF coefficients (kCSF>0), can exceed 2**31-1
-    Logical :: ls_from_csf        ! kCSF=3: L, S from csf_composition, lsj skipped
+    Logical :: ls_from_csf        ! kCSF=2: L, S from csf_composition, lsj skipped
     Integer(kind=int64) :: start_time, mem_int, mem_bit
     Character(Len=255)  :: strfmt
     Character(Len=16)   :: timeStr, memStr1, memStr2
@@ -146,6 +146,18 @@ Program pconf
     End If
 
      Call MPI_Bcast(kCSF, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, mpierr)
+     ! kCSF: 0 = determinants, 1 = CSFs by partial J**2 diagonalization, 2 = CSFs from coupled subshell states
+     If (kCSF < 0 .or. kCSF > 2) Then
+        If (mype == 0) Then
+            Write(strfmt,'(A,I0,A)') 'ERROR: kCSF=', kCSF, ' is not allowed; use 0 (determinants), 1 or 2 (CSFs)'
+            Write( *,'(A)') Trim(strfmt)
+            Write(11,'(A)') Trim(strfmt)
+            Close(11)
+        End If
+        Call MPI_Finalize(mpierr)
+        If (mype == 0) Error Stop 1
+        Stop
+     End If
      If (kCSF > 0) Then
         Call jbasis_init ! broadcasting/allocating for jbasis
         call jbasis(Nc,ncsf,nccj,max_ndcs,mype,npes) ! List of configuration state functions (CSF)
@@ -278,9 +290,9 @@ Program pconf
             Deallocate(ArrB)
             Allocate(ArrB(Nd, Nlv))
         End If
-        ! kCSF=3: leading CSFs of the levels with their coupling labels (master), and their LS/J1j
+        ! kCSF=2: leading CSFs of the levels with their coupling labels (master), and their LS/J1j
         ! composition (collective: blocks shared among the ranks), before the shell order is restored
-        If (kCSF == 3) Then
+        If (kCSF == 2) Then
             If (mype == 0) Call csf_leading(ncsf, Nc)
             Call csf_composition(ncsf, Nc, mype, npes)
         End If
@@ -324,12 +336,12 @@ Program pconf
     End If
 
     ! Call LSJ routines if kLSJ=1.
-    ! kCSF=3: csf_composition has already computed <L^2>, <S^2> of the levels in the CSF basis, with the
+    ! kCSF=2: csf_composition has already computed <L^2>, <S^2> of the levels in the CSF basis, with the
     ! one-electron elements and radial approximation of lsj, so lsj is skipped. lsj runs as before if
     ! the composition did not give all Nlv levels (comp_note says why).
     If (KLSJ == 1) Then
         ls_from_csf = .False.
-        If (mype == 0 .and. kCSF == 3) Then
+        If (mype == 0 .and. kCSF == 2) Then
             If (Allocated(comp_ls)) ls_from_csf = (Size(comp_ls, 2) == Nlv)
         End If
         Call MPI_Bcast(ls_from_csf, 1, MPI_LOGICAL, 0, MPI_COMM_WORLD, mpierr)
@@ -338,15 +350,15 @@ Program pconf
                 Xl(1:Nlv) = comp_ls(1,1:Nlv)
                 Xs(1:Nlv) = comp_ls(2,1:Nlv)
                 Xj(1:Nlv) = Tj(1:Nlv)
-                Write( *,'(4X,A)') 'kCSF=3: L, S taken from the CSF composition (CSF.RES); lsj skipped'
-                Write(11,'(4X,A)') 'kCSF=3: L, S taken from the CSF composition (CSF.RES); lsj skipped'
+                Write( *,'(4X,A)') 'kCSF=2: L, S taken from the CSF composition (CSF.RES); lsj skipped'
+                Write(11,'(4X,A)') 'kCSF=2: L, S taken from the CSF composition (CSF.RES); lsj skipped'
             End If
         Else
-            If (mype == 0 .and. kCSF == 3) Then
+            If (mype == 0 .and. kCSF == 2) Then
                 If (Allocated(comp_ls)) comp_note = 'fewer levels in CONF.WFS than Nlv'
                 If (Len_Trim(comp_note) == 0) comp_note = 'no CSF composition'
-                Write( *,'(4X,A)') 'kCSF=3: L, S from lsj ('//Trim(comp_note)//')'
-                Write(11,'(4X,A)') 'kCSF=3: L, S from lsj ('//Trim(comp_note)//')'
+                Write( *,'(4X,A)') 'kCSF=2: L, S from lsj ('//Trim(comp_note)//')'
+                Write(11,'(4X,A)') 'kCSF=2: L, S from lsj ('//Trim(comp_note)//')'
             End If
             Call AllocateLSJArrays(mype)
             If (mype == 0) Call Rdet('CONF.DET')
@@ -426,10 +438,9 @@ Contains
 
         ! ksym determines whether CSFs are used in the CI calculation
         ! ksym=0 - CSFs will not be used
-        ! ksym=1 - CSFs will be used
-        ! ksym=2 - CSFs will be used, J**2 eigenvectors by partial diagonalization (DSYEVX)
-        ! ksym=3 - CSFs will be used, built from subshell states coupled with Clebsch-Gordan coefficients
-        Write( 6,'(/4X,"kCSF = (0-no CSFs, 1-CSFs, 2-CSFs partial J**2, 3-CSFs subshell+CG) ",I1)') kCSF
+        ! ksym=1 - CSFs will be used, J**2 eigenvectors by partial diagonalization (DSYEVX)
+        ! ksym=2 - CSFs will be used, built from subshell states coupled with Clebsch-Gordan coefficients
+        Write( 6,'(/4X,"kCSF = (0-no CSFs, 1-CSFs partial J**2, 2-CSFs subshell+CG) ",I1)') kCSF
 
         ! Read configurations from file CONF.INP
         Call ReadConfigurations
@@ -2917,7 +2928,7 @@ Contains
         Real(type_real), Allocatable :: col(:)
 
         ! kCSF>0: the vectors are in the CSF basis and go to CONF.WFS, as in FormB/WriteXIJ (davidson.f90);
-        ! unsym and, for kCSF=3, csf_leading/csf_composition read them from there, and CONF.XIJ is written
+        ! unsym and, for kCSF=2, csf_leading/csf_composition read them from there, and CONF.XIJ is written
         ! in the determinant basis after unsym. (Before, they went to CONF.XIJ here, so the stages after
         ! Davidson used the last periodic FormB save in CONF.WFS.)
         If (mype == 0) Then

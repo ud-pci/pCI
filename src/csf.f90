@@ -26,7 +26,7 @@ Module csf
     Type(MPI_Comm)                :: ccj_node_comm
     Integer(Kind=int64)           :: ccj_bytes_rank = 0_int64
 
-    ! kCSF=3: coupling labels of the CSFs of every class, kept on the master (collect_labels) for the
+    ! kCSF=2: coupling labels of the CSFs of every class, kept on the master (collect_labels) for the
     ! table of leading CSFs (csf_leading). lab is the array returned by couple_csf; rep is the class
     ! representative; pos(k) is the position of subshell k of the coupling order in the shell list of a
     ! configuration (the same for all members, whose shells nonequiv_conf has aligned). csf_ntop is the
@@ -37,7 +37,7 @@ Module csf
     End Type
     Type(t_class_lab), Allocatable :: class_lab(:)
     Integer                        :: csf_ntop = 0
-    ! kCSF=3: effective L, S of the levels from csf_composition (master; comp_ls(1:2,lev)), used by pconf
+    ! kCSF=2: effective L, S of the levels from csf_composition (master; comp_ls(1:2,lev)), used by pconf
     ! in place of lsj when it holds all Nlv levels. Not allocated if the composition did not run.
     Real(dp), Allocatable, Public  :: comp_ls(:,:)
     ! why comp_ls is missing (master; empty if it is there), for the message of pconf
@@ -69,7 +69,7 @@ Contains
         Integer :: nconf, ncsf, max_ndcs
         Integer(Kind=int64) :: nccj
         Integer :: iconf_neq, iconf, ndi, ncsfi, ic1, i1, i2, j, nd_m, nd_m1
-        Integer(Kind=int64) :: k1, k2, nblk_max
+        Integer(Kind=int64) :: k1, nblk_max
         Integer :: jp
         Logical :: progress
         Integer :: an_id, nnd, num_done, sender, iconf_neq_task, iconf_neq_rcvd, ncsfi_rcvd, ndi_rcvd
@@ -78,15 +78,10 @@ Contains
         Integer, Parameter :: send_tag = 2001, return_tag = 2002, data_tag = 2003
         Type(MPI_STATUS) :: status
         Type(MPI_Datatype) :: mpi_type_real
-        Logical :: do_check, direct, stop_run
+        Logical :: do_check, stop_run
 
         Real(dp), Allocatable :: vec(:,:)
 
-
-        Type :: t_eigvec_buf
-            Real(dp), Allocatable :: data(:)
-        End Type
-        Type(t_eigvec_buf), Allocatable :: eigvec_bufs(:)
 
         Character(Len=256) :: strfmt
         Integer(Kind=int64) :: start_time, mem_jbasis, total_work, work_done
@@ -126,76 +121,68 @@ Contains
             End If
         End Do
 
-        ! kCSF=2,3: expected number of CSFs per class, Ncsf = Nd(M=J) - Nd(M=J+1),
+        ! Expected number of CSFs per class, Ncsf = Nd(M=J) - Nd(M=J+1),
         ! counted on master (configuration arrays Nc0, Nvc, Nip, Nq are not broadcast yet)
         Allocate(ncsf_exp(nconf_neq))
         ncsf_exp = 0
-        If (kCSF >= 2) Then
-            If (mype == 0) Then
-                Do iconf_neq = 1, nconf_neq
-                    iconf = first_iconf_for_neq(iconf_neq)
-                    nd_m  = count_dets(iconf, mj)
-                    nd_m1 = count_dets(iconf, mj+2)
-                    If (nd_m /= ndc_neq(iconf_neq)) Then
-                        Write(*,'(4X,A,I0,A,I0,A,I0)') 'ERROR: jbasis: Iconf=', iconf, ' has Ndi=', &
-                            ndc_neq(iconf_neq), ' but counting gives ', nd_m
-                        Call MPI_ABORT(MPI_COMM_WORLD, 1, ierr)
-                    End If
-                    ncsf_exp(iconf_neq) = nd_m - nd_m1
-                End Do
-            End If
-            Call MPI_Bcast(ncsf_exp, nconf_neq, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
-        End If
-        do_check = GetEnvLogical('CONF_CSF_J2_CHECK', .false.)
-
-        ! kCSF=2,3: the number of CSFs of every class is known before solving (ncsf_exp), so the offsets
-        ! and ccj_module can be set up now and the results stored in place, without per-class buffers
-        ! (master peak 1x instead of 2x nccj). kCSF=1 finds the counts by diagonalization: buffers.
-        direct = (kCSF >= 2)
-        If (direct) Then
-            ndcs(1:nconf_neq) = ncsf_exp(1:nconf_neq)
-            iplace_cj(1) = 0
-            Do iconf_neq = 2, nconf_neq
-                iplace_cj(iconf_neq) = iplace_cj(iconf_neq-1) + Int(ndcs(iconf_neq-1), int64)*ndc_neq(iconf_neq-1)
-            End Do
-            nccj = iplace_cj(nconf_neq) + Int(ndcs(nconf_neq), int64)*ndc_neq(nconf_neq)
-            ! one class goes in a single MPI message, whose count is a default Integer
-            nblk_max = MaxVal(Int(ndcs(1:nconf_neq), int64)*ndc_neq(1:nconf_neq))
-            stop_run = .false.
-            If (mype == 0) Then
-                Call FormattedMemSize(nccj*8_int64, memStr)
-                Write(strfmt,'(A,I0,A,I0,A)') 'jbasis: CSF coefficients nccj = ', nccj, ' ('//Trim(memStr)// &
-                    '), max class ', nblk_max
-                Write( *,'(4X,A)') Trim(strfmt)
-                Write(11,'(4X,A)') Trim(strfmt)
-                If (nblk_max > Int(Huge(1), int64)) Then
-                    Write(*,'(4X,A)') 'ERROR: jbasis: a class has more than 2**31-1 CSF coefficients'
+        If (mype == 0) Then
+            Do iconf_neq = 1, nconf_neq
+                iconf = first_iconf_for_neq(iconf_neq)
+                nd_m  = count_dets(iconf, mj)
+                nd_m1 = count_dets(iconf, mj+2)
+                If (nd_m /= ndc_neq(iconf_neq)) Then
+                    Write(*,'(4X,A,I0,A,I0,A,I0)') 'ERROR: jbasis: Iconf=', iconf, ' has Ndi=', &
+                        ndc_neq(iconf_neq), ' but counting gives ', nd_m
                     Call MPI_ABORT(MPI_COMM_WORLD, 1, ierr)
                 End If
-                Call csf_size_guard(nconf, npes, stop_run)
-            End If
-            ! CONF_CSF_NCSF_MAX exceeded: every rank stops here (no MPI_ABORT: no SIGTERM tracebacks)
-            Call MPI_Bcast(stop_run, 1, MPI_LOGICAL, 0, MPI_COMM_WORLD, ierr)
-            If (stop_run) Then
-                If (mype == 0) Close(11)
-                Call MPI_Finalize(ierr)
-                If (mype == 0) Error Stop 1
-                Stop
-            End If
-            If (nccj > 0) Call ccj_allocate(nccj, mype)
+                ncsf_exp(iconf_neq) = nd_m - nd_m1
+            End Do
         End If
+        Call MPI_Bcast(ncsf_exp, nconf_neq, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
+        do_check = GetEnvLogical('CONF_CSF_J2_CHECK', .false.)
+
+        ! The number of CSFs of every class is known before solving (ncsf_exp), so the offsets
+        ! and ccj_module are set up now and the results are stored in place.
+        ndcs(1:nconf_neq) = ncsf_exp(1:nconf_neq)
+        iplace_cj(1) = 0
+        Do iconf_neq = 2, nconf_neq
+            iplace_cj(iconf_neq) = iplace_cj(iconf_neq-1) + Int(ndcs(iconf_neq-1), int64)*ndc_neq(iconf_neq-1)
+        End Do
+        nccj = iplace_cj(nconf_neq) + Int(ndcs(nconf_neq), int64)*ndc_neq(nconf_neq)
+        ! one class goes in a single MPI message, whose count is a default Integer
+        nblk_max = MaxVal(Int(ndcs(1:nconf_neq), int64)*ndc_neq(1:nconf_neq))
+        stop_run = .false.
+        If (mype == 0) Then
+            Call FormattedMemSize(nccj*8_int64, memStr)
+            Write(strfmt,'(A,I0,A,I0,A)') 'jbasis: CSF coefficients nccj = ', nccj, ' ('//Trim(memStr)// &
+                '), max class ', nblk_max
+            Write( *,'(4X,A)') Trim(strfmt)
+            Write(11,'(4X,A)') Trim(strfmt)
+            If (nblk_max > Int(Huge(1), int64)) Then
+                Write(*,'(4X,A)') 'ERROR: jbasis: a class has more than 2**31-1 CSF coefficients'
+                Call MPI_ABORT(MPI_COMM_WORLD, 1, ierr)
+            End If
+            Call csf_size_guard(nconf, npes, stop_run)
+        End If
+        ! CONF_CSF_NCSF_MAX exceeded: every rank stops here (no MPI_ABORT: no SIGTERM tracebacks)
+        Call MPI_Bcast(stop_run, 1, MPI_LOGICAL, 0, MPI_COMM_WORLD, ierr)
+        If (stop_run) Then
+            If (mype == 0) Close(11)
+            Call MPI_Finalize(ierr)
+            If (mype == 0) Error Stop 1
+            Stop
+        End If
+        If (nccj > 0) Call ccj_allocate(nccj, mype)
 
         If (mype == 0) Then
             Call startTimer(start_time)
             strfmt = '(/4x,"Calculating matrix J**2")'
             Write(*,strfmt)
             Write(11,strfmt)
-            If (kCSF == 3) Then
-                strfmt = '(4x,"CSFs: subshell states coupled with Clebsch-Gordan coefficients (kCSF=3)")'
-            Else If (kCSF == 2) Then
-                strfmt = '(4x,"J**2 solver: DSYEVX, lowest Ncsf+1 eigenpairs per class (kCSF=2)")'
+            If (kCSF == 2) Then
+                strfmt = '(4x,"CSFs: subshell states coupled with Clebsch-Gordan coefficients (kCSF=2)")'
             Else
-                strfmt = '(4x,"J**2 solver: DSYEVD, full spectrum (kCSF=1)")'
+                strfmt = '(4x,"J**2 solver: DSYEVX, lowest Ncsf+1 eigenpairs per class (kCSF=1)")'
             End If
             Write(*,strfmt)
             Write(11,strfmt)
@@ -209,8 +196,8 @@ Contains
         total_work = sum(int(ndc_neq(1:nconf_neq), int64)**3)
         work_done  = 0_int64
         jp = 1
-        ! progress lines only for kCSF=1,2 (the J**2 diagonalizations); kCSF=3 takes seconds
-        progress = kCSF < 3
+        ! progress lines only for kCSF=1 (the J**2 diagonalizations); kCSF=2 takes seconds
+        progress = kCSF == 1
 
         ! Sort dispatch order by descending ndc_neq so the costliest tasks go out first
         Allocate(dispatch_order(nconf_neq))
@@ -233,8 +220,8 @@ Contains
         End Do
 
         ! Report estimated memory requirements before dispatch
-        ! (kCSF=3 builds no ndi x ndi matrix, and its cost is not ~ndi**3)
-        If (mype == 0 .and. kCSF < 3) Then
+        ! (kCSF=2 builds no ndi x ndi matrix, and its cost is not ~ndi**3)
+        If (mype == 0 .and. kCSF == 1) Then
             ! Worker peak memory: ndi_max x ndi_max matrix (zz)
             mem_jbasis = int(maxval(ndc_neq(1:nconf_neq)), int64)**2 * 8_int64
             Call FormattedMemSize(mem_jbasis, memStr)
@@ -253,22 +240,13 @@ Contains
         End If
 
         If (npes == 1) Then
-            Allocate(eigvec_bufs(nconf_neq))
             Do i1 = 1, nconf_neq
                 iconf_neq = dispatch_order(i1)
                 iconf = first_iconf_for_neq(iconf_neq)
                 ndi   = ndc_neq(iconf_neq)
                 Call solve_j2(iconf_neq, iconf, ndi, ncsf_exp(iconf_neq), idet1, idet2, mype, do_check, ncsfi, vec)
-                If (direct) Then
-                    If (ncsfi > 0) ccj_module(iplace_cj(iconf_neq)+1:iplace_cj(iconf_neq)+ndi*ncsfi) = &
-                                   Reshape(vec, [ndi*ncsfi])
-                Else
-                    ndcs(iconf_neq) = ncsfi
-                    If (ncsfi > 0) Then
-                        Allocate(eigvec_bufs(iconf_neq)%data(ndi * ncsfi))
-                        eigvec_bufs(iconf_neq)%data = Reshape(vec, [ndi*ncsfi])
-                    End If
-                End If
+                If (ncsfi > 0) ccj_module(iplace_cj(iconf_neq)+1:iplace_cj(iconf_neq)+ndi*ncsfi) = &
+                               Reshape(vec, [ndi*ncsfi])
                 Deallocate(vec)
                 Write(18,strfmt) iconf_neq, iconf, ndi, ncsfi, mype
                 work_done = work_done + int(ndi, int64)**3
@@ -283,7 +261,6 @@ Contains
             Close(unit=18)
         Else
             If (mype == 0) Then
-                Allocate(eigvec_bufs(nconf_neq))
                 nnd = 1
                 num_done = 0
                 Do an_id = 1, npes-1
@@ -301,29 +278,15 @@ Contains
                     iconf_neq_rcvd = header(1)
                     ncsfi_rcvd     = header(2)
                     ndi_rcvd = ndc_neq(iconf_neq_rcvd)
-                    If (direct) Then
-                        If (ncsfi_rcvd /= ndcs(iconf_neq_rcvd)) Then
-                            Write(*,'(4X,A,I0,A,I0,A,I0)') 'ERROR: jbasis: class ', iconf_neq_rcvd, ' returned ', &
-                                ncsfi_rcvd, ' CSFs, expected ', ndcs(iconf_neq_rcvd)
-                            Call MPI_ABORT(MPI_COMM_WORLD, 1, ierr)
-                        End If
-                        If (ncsfi_rcvd > 0) Then
-                            k1 = iplace_cj(iconf_neq_rcvd) + 1
-                            Call MPI_RECV(ccj_module(k1:k1+ndi_rcvd*ncsfi_rcvd-1), ndi_rcvd * ncsfi_rcvd, &
-                                          MPI_DOUBLE_PRECISION, sender, data_tag, MPI_COMM_WORLD, status, ierr)
-                        End If
-                    Else
-                        ndcs(iconf_neq_rcvd) = ncsfi_rcvd
-                        If (Int(ndi_rcvd, int64)*ncsfi_rcvd > Int(Huge(1), int64)) Then
-                            Write(*,'(4X,A,I0,A)') 'ERROR: jbasis: class ', iconf_neq_rcvd, &
-                                ' has more than 2**31-1 CSF coefficients'
-                            Call MPI_ABORT(MPI_COMM_WORLD, 1, ierr)
-                        End If
-                        If (ncsfi_rcvd > 0) Then
-                            Allocate(eigvec_bufs(iconf_neq_rcvd)%data(ndi_rcvd * ncsfi_rcvd))
-                            Call MPI_RECV(eigvec_bufs(iconf_neq_rcvd)%data, ndi_rcvd * ncsfi_rcvd, &
-                                          MPI_DOUBLE_PRECISION, sender, data_tag, MPI_COMM_WORLD, status, ierr)
-                        End If
+                    If (ncsfi_rcvd /= ndcs(iconf_neq_rcvd)) Then
+                        Write(*,'(4X,A,I0,A,I0,A,I0)') 'ERROR: jbasis: class ', iconf_neq_rcvd, ' returned ', &
+                            ncsfi_rcvd, ' CSFs, expected ', ndcs(iconf_neq_rcvd)
+                        Call MPI_ABORT(MPI_COMM_WORLD, 1, ierr)
+                    End If
+                    If (ncsfi_rcvd > 0) Then
+                        k1 = iplace_cj(iconf_neq_rcvd) + 1
+                        Call MPI_RECV(ccj_module(k1:k1+ndi_rcvd*ncsfi_rcvd-1), ndi_rcvd * ncsfi_rcvd, &
+                                      MPI_DOUBLE_PRECISION, sender, data_tag, MPI_COMM_WORLD, status, ierr)
                     End If
                     Write(18,strfmt) iconf_neq_rcvd, first_iconf_for_neq(iconf_neq_rcvd), ndi_rcvd, ncsfi_rcvd, sender
                     work_done = work_done + int(ndi_rcvd, int64)**3
@@ -364,28 +327,10 @@ Contains
 
         Deallocate(dispatch_order)
 
-        ! kCSF=3: coupling labels of the CSFs, for the table of leading CSFs (csf_leading)
-        If (mype == 0 .and. kCSF == 3) Call collect_labels(first_iconf_for_neq, ncsf_exp)
-
-        ! Broadcast ndcs from master to all ranks
-        Call MPI_Bcast(ndcs, nconf_neq, MPI_INTEGER, 0, MPI_COMM_WORLD, ierr)
-
-        nccj = 0
-        Do iconf_neq = 1, nconf_neq
-            nccj = nccj + Int(ndcs(iconf_neq), int64) * ndc_neq(iconf_neq)
-        End Do
-
-        ! All ranks: allocate ccj_module (one shared window per node);
-        ! for kCSF=2,3 this was done before solving
-        If (.not. direct .and. nccj > 0) Call ccj_allocate(nccj, mype)
+        ! kCSF=2: coupling labels of the CSFs, for the table of leading CSFs (csf_leading)
+        If (mype == 0 .and. kCSF == 2) Call collect_labels(first_iconf_for_neq, ncsf_exp)
 
         If (mype == 0) Then
-            ! Master peak: for kCSF=1 eigvec_bufs and ccj_module coexist briefly during assembly
-            mem_jbasis = int(nccj, int64) * 8_int64
-            If (.not. direct) mem_jbasis = 2_int64 * mem_jbasis
-            Call FormattedMemSize(mem_jbasis, memStr)
-            Write(*,'(4X,A,A)') 'jbasis: master peak memory during ccj assembly: ', Trim(memStr)
-            Write(11,'(4X,A,A)') 'jbasis: master peak memory during ccj assembly: ', Trim(memStr)
             mem_jbasis = int(nccj, int64) * 8_int64
             Call FormattedMemSize(mem_jbasis, memStr)
             Call FormattedMemSize(ccj_bytes_rank, memStr2)
@@ -395,30 +340,7 @@ Contains
             Write(11,'(4X,A)') Trim(strfmt)
         End If
 
-        iplace_cj(1) = 0
-        Do iconf_neq = 2, nconf_neq
-            ic1 = iconf_neq-1
-            iplace_cj(iconf_neq) = iplace_cj(ic1) + Int(ndcs(ic1), int64)*ndc_neq(ic1)
-        End Do
-
-        ! kCSF=1: master assembles ccj_module from eigvec_bufs; then ccj_module is copied to all nodes/ranks
-        If (mype == 0 .and. nccj > 0 .and. .not. direct) Then
-            Do iconf_neq = 1, nconf_neq
-                ncsfi = ndcs(iconf_neq)
-                If (ncsfi > 0) Then
-                    ndi = ndc_neq(iconf_neq)
-                    k1 = iplace_cj(iconf_neq) + 1
-                    k2 = k1 + ndi*ncsfi - 1
-                    ccj_module(k1:k2) = eigvec_bufs(iconf_neq)%data
-                End If
-            End Do
-            Do iconf_neq = 1, nconf_neq
-                If (Allocated(eigvec_bufs(iconf_neq)%data)) Deallocate(eigvec_bufs(iconf_neq)%data)
-            End Do
-            Deallocate(eigvec_bufs)
-        End If
-        If (Allocated(eigvec_bufs)) Deallocate(eigvec_bufs)
-
+        ! ccj_module was filled on the master; copy it to all nodes
         If (nccj > 0) Call ccj_distribute(nccj, mype)
 
         ncsf = 0
@@ -473,6 +395,8 @@ Contains
         Real(dp), Parameter :: r_csf = 0.85e-9_dp, r_jb = 1.0e-9_dp, f_pre = 6.0e-3_dp, r_pair = 8.0e-5_dp
         ! compute_zzc_block uses DGEMM for blocks with nci*ncj >= 1024: f_dgemm x the flat rate there
         Real(dp), Parameter :: f_dgemm = 0.080_dp
+        ! kCSF=1: DSYEVX of an Nd x Nd J**2 matrix on one core, ~ r_j1 * Nd**3 s (empirical)
+        Real(dp), Parameter :: r_j1 = 2.0e-10_dp
         Integer :: iconf, jconf, ic, k, ncmax, nbig, nstop, nlimit, nw, icomp
         Real(dp) :: xd, xc, yd, yc, t_row_max, t_jb, t_jb_max, t_jb_sum, nccj_big, nccj_all
         Real(dp), Allocatable :: trow(:)
@@ -524,11 +448,16 @@ Contains
         End If
         t_row_max = MaxVal(trow)
 
-        ! jbasis: one class per worker, cost Nd*Ncsf**2 (orthonormality check); nccj is stored per class
+        ! jbasis: one class per worker; cost Nd*Ncsf**2 for kCSF=2 (orthonormality check), Nd**3 for
+        ! kCSF=1 (DSYEVX on the J**2 matrix of the class); nccj is stored per class
         t_jb_max = 0; t_jb_sum = 0; nccj_big = 0; nccj_all = 0
         Do ic = 1, nconf_neq
             xd = Real(ndc_neq(ic), dp); xc = Real(ndcs(ic), dp)
-            t_jb = r_jb * Max(1.0_dp, xc / 1500.0_dp)**0.78_dp * xd * xc * xc
+            If (kCSF == 1) Then
+                t_jb = r_j1 * xd**3
+            Else
+                t_jb = r_jb * Max(1.0_dp, xc / 1500.0_dp)**0.78_dp * xd * xc * xc
+            End If
             t_jb_sum = t_jb_sum + t_jb
             t_jb_max = Max(t_jb_max, t_jb)
             nccj_all = nccj_all + xd * xc
@@ -606,10 +535,9 @@ Contains
     Subroutine solve_j2(iconf_neq, iconf, ndi, ncsf_expected, idet1, idet2, mype, do_check, ncsfi, vec)
         ! Eigenvectors of J**2 with J=Jm for one class of nonequivalent configurations
         ! (representative iconf), returned in vec(ndi,ncsfi).
-        ! kCSF=1: full spectrum by DSYEVD (DSYEV if LWORK exceeds the 32-bit limit)
-        ! kCSF=2: lowest ncsf_expected+1 eigenpairs by DSYEVX; Z is separate from A,
+        ! kCSF=1: lowest ncsf_expected+1 eigenpairs by DSYEVX; Z is separate from A,
         !         the extra eigenvalue checks the gap above J=Jm
-        ! kCSF=3: no diagonalization in the full M space; subshell states coupled with
+        ! kCSF=2: no diagonalization in the full M space; subshell states coupled with
         !         Clebsch-Gordan coefficients (couple_csf)
         Use mpi_f08
         Implicit None
@@ -619,21 +547,20 @@ Contains
         Integer, Intent(Out) :: ncsfi
         Real(dp), Allocatable, Intent(Out) :: vec(:,:)
 
-        External :: DSYEV, DSYEVD, DSYEVX, DGEMM
+        External :: DSYEVX, DGEMM
         Real(dp), External :: DLAMCH
-        Integer :: n1, n2, i1, k, ifail, jtt, lwork, liwork, nev, nfound, ierr, info
+        Integer :: n1, n2, i1, ifail, lwork, nev, nfound, ierr, info
         Integer, Allocatable :: iwork(:), ifl(:)
-        Real(dp) :: tj, lam0, lam1, abstol, vl, vu, err_orth, err_res
+        Real(dp) :: lam0, lam1, abstol, vl, vu, err_orth, err_res
         Real(dp), Allocatable :: zz(:,:), de(:), dd(:), z(:,:), s(:,:)
         Real(dp), Dimension(4) :: realtmp
-        Real(dp), Parameter :: limint32 = 2147483647.d0
 
         n1 = mdc(iconf)+1
         n2 = n1+ndi-1
         lam0 = Real(mj*(mj+2), dp)          ! 4J(J+1) for J=Jm: build_j2 works in units of 2j, 2m
         lam1 = Real((mj+2)*(mj+4), dp)      ! next eigenvalue allowed in the M=Jm sector
 
-        If (kCSF == 3) Then
+        If (kCSF == 2) Then
             ncsfi = ncsf_expected
             Allocate(vec(ndi,ncsfi))
             If (ncsfi == 0) Return
@@ -643,7 +570,7 @@ Contains
                     ', info=', info
                 Call MPI_ABORT(MPI_COMM_WORLD, 1, ierr)
             End If
-        Else If (kCSF == 2) Then
+        Else
             ncsfi = ncsf_expected
             Allocate(vec(ndi,ncsfi))
             If (ncsfi == 0) Return
@@ -661,8 +588,8 @@ Contains
             Call DSYEVX('V','I','U',ndi,zz,ndi,vl,vu,1,nev,abstol,nfound,de,z,ndi,dd,lwork,iwork,ifl,ifail)
             Deallocate(dd, iwork, ifl)
             If (ifail /= 0 .or. nfound /= nev) Then
-                Write(*,'(4X,A,I0,A,I0,A,I0,A,I0)') 'ERROR: Core ', mype, ' DSYEVX failed for Iconf=', iconf, &
-                    ', info=', ifail, ', eigenpairs found ', nfound
+                Write(*,'(4X,A,I0,A,I0,A,I0,A,I0,A)') 'ERROR: Core ', mype, ' DSYEVX failed for Iconf=', iconf, &
+                    ', info=', ifail, ', eigenpairs found ', nfound, '; kCSF=2 builds the same CSF space without it'
                 Call MPI_ABORT(MPI_COMM_WORLD, 1, ierr)
             End If
             Do i1 = 1, ncsfi
@@ -681,62 +608,11 @@ Contains
             End If
             vec = z(:,1:ncsfi)
             Deallocate(z)
-        Else
-            Allocate(zz(ndi,ndi), de(ndi))
-            zz = 0.d0
-            Call build_j2(n1, n2, ndi, idet1, idet2, zz)
-            If (ndi > 0) Then
-                Allocate(iwork(3+5*ndi))
-                Call DSYEVD('V','U',ndi,zz,ndi,de,realtmp,-1,iwork,-1,ifail)
-                If (ifail == 0 .and. realtmp(1) <= limint32) Then
-                    lwork = Nint(realtmp(1))
-                    liwork = iwork(1)
-                    deallocate(iwork)
-                    Allocate(dd(lwork), iwork(liwork))
-                    Call DSYEVD('V','U',ndi,zz,ndi,de,dd,lwork,iwork,liwork,ifail)
-                    Deallocate(dd,iwork)
-                Else
-                    Deallocate(iwork)
-                    Write(*,'(4X,A,I0,A,I0,A,F12.0,A)') 'WARNING: Core ', mype, &
-                    ' uses DSYEV. DSYEVD for Ndi=', ndi, &
-                    ' requires LWORK ', realtmp(1), ' That exceeds 32-bit limit.'
-                    Call DSYEV('V','U',ndi,zz,ndi,de,realtmp,-1,ifail)
-                    lwork = Nint(realtmp(1))
-                    Allocate(dd(lwork))
-                    Call DSYEV('V','U',ndi,zz,ndi,de,dd,lwork,ifail)
-                    Deallocate(dd)
-                End If
-                If (ifail /= 0) Then
-                    Write(*,*) mype, ' core: Solver failed with ifail =', ifail
-                    Call MPI_ABORT(MPI_COMM_WORLD, 1, ierr)
-                End If
-            End If
-            ncsfi = 0
-            Do i1 = 1, ndi
-                tj  = 0.5d0*(dsqrt(1.d0+de(i1))-1.d0)
-                jtt = 2*tj+0.0001
-                If (dabs(2*tj-jtt) > 1.d-7) Then
-                    Write(*,'(/2x,a/2x,a,f16.8,/2x,2(2x,a,i3))') &
-                        '*** Value of j in jbasis is wrong ***','J=',tj,'Configuration:',iconf,'Core',mype
-                    Call MPI_ABORT(MPI_COMM_WORLD, 1, ierr)
-                End If
-                If (jtt == mj) ncsfi = ncsfi + 1
-            End Do
-            Allocate(vec(ndi,ncsfi))
-            k = 0
-            Do i1 = 1, ndi
-                tj  = 0.5d0*(dsqrt(1.d0+de(i1))-1.d0)
-                jtt = 2*tj+0.0001
-                If (jtt == mj) Then
-                    k = k + 1
-                    vec(1:ndi,k) = zz(1:ndi,i1)
-                End If
-            End Do
         End If
 
-        ! Orthonormality of the returned vectors (always for kCSF=2,3);
+        ! Orthonormality of the returned vectors (always);
         ! with CONF_CSF_J2_CHECK also the residual |4J**2 v - lam0 v|, from a rebuilt J**2 block
-        If (ncsfi > 0 .and. (kCSF >= 2 .or. do_check)) Then
+        If (ncsfi > 0) Then
             Allocate(s(ncsfi,ncsfi))
             Call DGEMM('T','N',ncsfi,ncsfi,ndi,1.d0,vec,ndi,vec,ndi,0.d0,s,ncsfi)
             Do i1 = 1, ncsfi
@@ -765,7 +641,7 @@ Contains
     End Subroutine solve_j2
 
     Subroutine couple_csf(n1, ndi, ncsfi, vec, info, lab, lshl)
-        ! kCSF=3: the ncsfi CSFs (J=M=Jm) of the class whose determinants are Iarr(:,n1:n1+ndi-1),
+        ! kCSF=2: the ncsfi CSFs (J=M=Jm) of the class whose determinants are Iarr(:,n1:n1+ndi-1),
         ! built without diagonalization in the full M space:
         ! 1) subshell states |alpha J_k M_k>: null space of J+ in the M_k=J_k sector of each open
         !    subshell, then lowered with J- (Condon-Shortley phases);
@@ -1215,7 +1091,7 @@ Contains
     End Function count_dets
 
     Subroutine collect_labels(first_iconf, ncsf_cls)
-        ! kCSF=3, master only: coupling labels of the CSFs of every class (couple_csf with ndi = 0, which
+        ! kCSF=2, master only: coupling labels of the CSFs of every class (couple_csf with ndi = 0, which
         ! repeats the walk over the coupling paths without building coefficients) and the position of each
         ! coupled subshell in the shell list of the class representative. Needs Iarr.
         Use mpi_f08
@@ -1252,7 +1128,7 @@ Contains
     End Subroutine collect_labels
 
     Subroutine csf_designation(iconf, ic, str)
-        ! Coupling designation of CSF ic of configuration iconf (kCSF=3), subshells in coupling order:
+        ! Coupling designation of CSF ic of configuration iconf (kCSF=2), subshells in coupling order:
         ! "4f5/2^2(2) 4f7/2^4(4,v2)[2] 6s1/2^2" = n l j^q (J_k) [X_k]. J_k is the subshell angular
         ! momentum, followed by ",v" and the seniority when the subshell has several states with this J_k,
         ! and by a, b, ... when it has several states with this J_k and v_k (j >= 9/2); X_k is the angular
@@ -1329,7 +1205,7 @@ Contains
     End Subroutine csf_designation
 
     Subroutine csf_leading(ncsf, nconf)
-        ! kCSF=3, master only: writes the csf_ntop CSFs of largest weight of every level with their
+        ! kCSF=2, master only: writes the csf_ntop CSFs of largest weight of every level with their
         ! coupling designation (csf_designation) to CSF.RES; stdout gets one line, CONF.RES nothing.
         ! The CSF vectors are read from CONF.WFS, as in unsym. Must be called before restore_det_order.
         ! class_lab is freed by csf_composition (called next).
@@ -1356,9 +1232,9 @@ Contains
         End If
         Allocate(ccs(ncsf), itop(ntop))
 
-        Write(iu,'(1X,A,I0,A,I0,A,F5.1)') 'kCSF=3 CSF basis: Nc = ', nconf, ', Ncsf = ', ncsf, ', J = ', 0.5d0*mj
+        Write(iu,'(1X,A,I0,A,I0,A,F5.1)') 'kCSF=2 CSF basis: Nc = ', nconf, ', Ncsf = ', ncsf, ', J = ', 0.5d0*mj
         Write(iu,'(/1X,A,I0,A)') 'Leading CSFs of the levels (up to ', ntop, ' per level; CONF_CSF_NTOP)'
-        Write(iu,'(1X,A)') 'CSF = a jj-coupled basis state of kCSF=3: subshells n l j^q in coupling'
+        Write(iu,'(1X,A)') 'CSF = a jj-coupled basis state of kCSF=2: subshells n l j^q in coupling'
         Write(iu,'(1X,A)') '  order; (J_k) = J of subshell k, with ",v" = seniority if the subshell'
         Write(iu,'(1X,A)') '  has several states of this J, and a, b, ... if several of this J and v;'
         Write(iu,'(1X,A)') '  [X_k] = J of subshells 1..k, from the second open subshell on;'
@@ -1414,7 +1290,7 @@ Contains
         Write(iu,'(1X,79("="))')
         Close(unit=iu)
         Close(unit=17)
-        Write(*,'(4X,A,I0,A)') 'kCSF=3: leading CSFs of ', nlev, ' levels written to CSF.RES'
+        Write(*,'(4X,A,I0,A)') 'kCSF=2: leading CSFs of ', nlev, ' levels written to CSF.RES'
         Deallocate(ccs, itop)
 
     End Subroutine csf_leading
@@ -1466,7 +1342,7 @@ Contains
     End Subroutine write_wrapped
 
     Subroutine csf_composition(ncsf, nconf, mype, npes)
-        ! kCSF=3, master only, after csf_leading and before unsym/restore_det_order (it needs ccj and the
+        ! kCSF=2, master only, after csf_leading and before unsym/restore_det_order (it needs ccj and the
         ! determinant order of jbasis). Appends to CSF.RES the composition of every level in two coupling
         ! schemes (the jj scheme is the CSF basis itself, csf_leading). Per nonrelativistic configuration
         ! (block), with p = the open n l shell of lowest orbital index:
@@ -1780,7 +1656,7 @@ Contains
                     nbk = nbk + ndcs(nc_neq(blk_cfg(i)))
                 End Do
             End If
-            Write(*,'(4X,A)') 'kCSF=3 composition estimate (rough): slowest rank '//Trim(fmt_t(t_slow))//','
+            Write(*,'(4X,A)') 'kCSF=2 composition estimate (rough): slowest rank '//Trim(fmt_t(t_slow))//','
             If (ib > 0) Write(*,'(4X,A,I0,A)') '        largest block '//Trim(fmt_t(blk_t(ib)))//' (', nbk, &
                 ' CSFs), all blocks '//Trim(fmt_t(Sum(blk_t, Mask=blk_tskip <= 0.d0 .and. blk_skip <= 0.d0)))
             If (nskip > 0) Write(*,'(4X,A,I0,A,I0,A)') '        not counted: blocks skipped for memory ', &
@@ -2187,7 +2063,7 @@ Contains
             Write(iu,'(1X,79("="))')
             Write(iu,'(1X,A)') 'Legend of the level composition'
             Write(iu,'(1X,A)') 'parent = the open n l shell of lowest orbital index of each configuration'
-            Write(iu,'(1X,A)') 'jj   : the kCSF=3 CSFs themselves, see the first table'
+            Write(iu,'(1X,A)') 'jj   : the kCSF=2 CSFs themselves, see the first table'
             Write(iu,'(1X,A)') 'LS   : total L and S, with the LS term of the parent shell in parentheses'
             Write(iu,'(1X,A)') 'J1j  : the parent LS coupled to its J_p; the other subshells in orbital'
             Write(iu,'(1X,A)') '       order, (J_k) and [J of all subshells up to k] as in the first table'
@@ -2209,7 +2085,7 @@ Contains
             Close(iu)
         End If
         ! two lines of < 80 characters; numbers without padding
-        Write(*,'(4X,A,I0,A)') 'kCSF=3: LS/J1j composition of ', nlev, ' levels written to CSF.RES'
+        Write(*,'(4X,A,I0,A)') 'kCSF=2: LS/J1j composition of ', nlev, ' levels written to CSF.RES'
         Write(str,'(ES9.2)') devmax
         Write(tstr,'(F12.1)') tend-tstart
         Write(*,'(4X,A,I0,A,I0,A)') '        ', nblk, ' blocks on ', Merge(npes, 1, par), &
@@ -3971,7 +3847,7 @@ Contains
 
         ! Stored elements with |H| <= hdrop are dropped, diagonal elements excepted. Positions of whole
         ! interacting blocks are generated, so many values are exact or rounding-level zeros (most of them
-        ! for kCSF=3). hdrop = Drop of CONF.INP (params; read on the master, broadcast with Nemu;
+        ! for kCSF=2). hdrop = Drop of CONF.INP (params; read on the master, broadcast with Nemu;
         ! default 1e-12; 0 drops exact zeros only; a negative value keeps every element, as before).
         ! The environment variable CONF_HDROP of earlier versions of this branch is no longer read.
         If (mype == 0) Then

@@ -161,7 +161,7 @@ Module conf_init
             '#KRefresh=# recompute H*b every N Davidson iterations (default 20)',      &
             '#KWeights=# 0=do not write CONF.WGT, 1=write (default 0)',                 &
             '#MaxNd0=  # initial Davidson approximation size (default 3000)',           &
-            '#kCSF=    # 0=dets, 1=CSF J**2 diag, 2=CSF partial J**2, 3=CSF subshell+CG (default 0)', &
+            '#kCSF=    # 0=dets, 1=CSF partial J**2, 2=CSF subshell+CG (default 0)', &
             '#KHB=     # 0=split H by rows, 1=into blocks for H*v (default 1)']
 
         Open(unit=99, file='ci.in', status='OLD', iostat=err_stat)
