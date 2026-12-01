@@ -75,8 +75,9 @@ done
 
 # Link the CI files of the odd levels into a pdtm directory, as dtm.py does.
 link_odd() {
+    local src=${1:-odd1}
     for file in CONF.INP CONF.DAT CONF.INT CONF.DET CONF.XIJ CONFSTR.RES; do
-        ln -s "../odd1/$file" "$file"
+        ln -s "../$src/$file" "$file"
     done
 }
 
@@ -114,6 +115,45 @@ for dir in even0 odd1; do
     echo "${dir}_emu, $nprocs rank(s):"
     check_converged "${dir}_emu"
     python3 "$here/../compare.py" "$here/ref/${dir}_emu/pconf.csv" pconf.csv || status=1
+done
+
+# Repeat pconf for the odd levels in the CSF basis, kCSF=1 and 2.
+# CSFs already have J=1, so Kv=3 (J projection) becomes Kv=4.
+# The results must match the determinant reference. If kCSF were ignored,
+# Kv=4 would also give levels of other J, and the comparison would fail.
+for kcsf in 1 2; do
+    dir=odd1_csf$kcsf
+    mkdir "$work/$dir"
+    cd "$work/$dir"
+    cp ../odd1/{CONF.DAT,CONF.INT,CONF.GNT,HFD.DAT,ci.in} .
+    printf '\nkCSF = %s\n' "$kcsf" >> ci.in
+    sed 's/^ Kv = *3/ Kv =  4/' ../odd1/CONF.INP > CONF.INP
+    step pconf pconf.out mpirun --oversubscribe -n "$nprocs" "$BIN/pconf"
+    echo "$dir, $nprocs rank(s):"
+    check_converged "$dir"
+    python3 "$here/../compare.py" "$here/ref/odd1/pconf.csv" pconf.csv || status=1
+done
+
+# pdtm on the kCSF=2 vectors, which pconf writes to CONF.XIJ in the determinant basis.
+mkdir "$work/tm_csf"
+cd "$work/tm_csf"
+cp ../tm/dtm.in .
+link_odd odd1_csf2
+ln -s ../even0/CONF.DET CONF1.DET
+ln -s ../even0/CONF.XIJ CONF1.XIJ
+ln -s ../even0/CONFSTR.RES CONFSTR1.RES
+step pdtm pdtm.out mpirun --oversubscribe -n "$nprocs" "$BIN/pdtm"
+echo "tm_csf, $nprocs rank(s):"
+python3 "$here/../compare.py" "$here/ref/tm/tm.csv" tm.csv || status=1
+
+mkdir "$work/dm_csf"
+cd "$work/dm_csf"
+cp ../dm/dtm.in .
+link_odd odd1_csf2
+step pdtm pdtm.out mpirun --oversubscribe -n "$nprocs" "$BIN/pdtm"
+for file in GF A_hf B_hf; do
+    echo "dm_csf $file, $nprocs rank(s):"
+    python3 "$here/../compare.py" "$here/ref/dm/$file.RES" "$file.RES" || status=1
 done
 
 exit $status

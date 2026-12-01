@@ -30,10 +30,11 @@ Output Files:
 * ``CONFSTR.RES`` - list of top contributing configurations along with their atomic term symbol for each energy level
 * ``progress.conf`` - binary file recording Davidson iteration progress (used to resume interrupted runs)
 
-Additional output files when ``kCSF = 1``:
+Additional output files when ``kCSF > 0``:
 
-* ``CSF.LOG`` - log of the :math:`J^2` matrix diagonalization used to construct the CSF basis
-* ``CONF.WFS`` - CSF wave functions used internally when transforming back to the determinant basis
+* ``CSF.LOG`` - numbers of determinants and CSFs of each class of equivalent configurations
+* ``CONF.WFS`` - CSF wave functions (the final Davidson vectors) used when transforming back to the determinant basis and for ``CSF.RES``
+* ``CSF.RES`` (``kCSF = 2``) - leading CSFs and the LS and J1j composition of each level
 
 The keyword parameters in ``CONF.INP`` are case-insensitive. The following is a sample of the head of a ``CONF.INP`` for calculating the even-parity states of :math:`\text{Ir}^{17+}`. Here, we include 481 relativistic configurations in the CI space, and 1132 relativistic configurations in the PT space (if ``conf_pt`` is to be used after ``pconf``).
 
@@ -97,7 +98,7 @@ In addition to the input files listed above, ``pconf`` also requires the file ``
 	KRefresh = N         - recompute H*b every N Davidson iterations; 1 recomputes every iteration (default: 20)
 	KWeights = (0,1)     - write configuration weights to CONF.WGT (default: 0)
 	MaxNd0 = N           - maximum number of determinants in initial approximation (default: 3000)
-	kCSF   = (0,1)       - use CSF basis for diagonalization (default: 0)
+	kCSF   = (0,1,2)     - use CSF basis for diagonalization (default: 0)
 	KHB    = (0,1)       - Hamiltonian block partitioning in the Davidson procedure (default: 1)
 
 The value of ``Kl`` can take the following values:
@@ -131,14 +132,15 @@ The value of ``Kw`` can take the following values:
 The value of ``KLSJ`` can take the following values:
 
 * ``KLSJ = 0`` - do not calculate :math:`\langle S^2 \rangle`, :math:`\langle L^2 \rangle`, or form approximate terms for each energy level
-* ``KLSJ = 1`` - calculate :math:`\langle S^2 \rangle`, :math:`\langle L^2 \rangle`, and form approximate term symbols for each energy level
+* ``KLSJ = 1`` - calculate :math:`\langle S^2 \rangle`, :math:`\langle L^2 \rangle`, and form approximate term symbols for each energy level (with ``kCSF = 2``, from the level composition, see `CSF Basis`_)
 
 The value of ``kCSF`` can take the following values:
 
 * ``kCSF = 0`` - use the standard determinant basis (default)
-* ``kCSF = 1`` - use a symmetry-adapted CSF (configuration state function) basis
+* ``kCSF = 1`` - use a symmetry-adapted CSF (configuration state function) basis, from the lowest eigenpairs of :math:`J^2`
+* ``kCSF = 2`` - CSFs built without diagonalization, from subshell states coupled with Clebsch-Gordan coefficients; also writes the level composition to ``CSF.RES``
 
-When ``kCSF = 1``, ``pconf`` first constructs the CSF basis by diagonalizing the :math:`J^2` matrix within each relativistic configuration block and selecting eigenstates with the correct total angular momentum. The Hamiltonian is then formed and diagonalized in this CSF basis, which is smaller than the full determinant space and can significantly reduce computation time for large calculations. After diagonalization, the wave functions are transformed back to the determinant basis before writing ``CONF.XIJ``.
+When ``kCSF = 1``, ``pconf`` first constructs the CSF basis by computing the lowest eigenvectors of the :math:`J^2` matrix within each relativistic configuration block, those with the correct total angular momentum; ``kCSF = 2`` gives the same space without the diagonalization, so both give the same energies as ``kCSF = 0``. ``kCSF = 2`` is the faster choice. The Hamiltonian is then formed and diagonalized in this CSF basis, which is smaller than the full determinant space and can significantly reduce computation time for large calculations. After diagonalization, the wave functions are transformed back to the determinant basis before writing ``CONF.XIJ``.
 
 The value of ``KHB`` can take the following values:
 
@@ -147,10 +149,57 @@ The value of ``KHB`` can take the following values:
 
 When ``KHB = 1``, each core needs only parts of the vectors in the Davidson procedure, which lowers the memory per core and speeds up large runs. It takes effect from 16 cores up; with fewer cores, the row distribution is used. Both settings give the same results.
 
+CSF Basis
+~~~~~~~~~
+
+With ``kCSF > 0``, ``Kv = 3`` (J-projection) cannot be used. ``KHB`` acts on the CSF Hamiltonian in the same way as on the determinant one. A continuation with ``Kl4 = 2`` starts from the CSF-basis vectors in ``CONF.WFS``, so it should use the same ``kCSF`` as the run that wrote them.
+
+The CSF basis is cheap when the configurations are small. The cost grows with the number of CSFs per configuration: ``jbasis`` scales as :math:`N_d N_{\text{CSF}}^2` per configuration with ``kCSF = 2`` (as :math:`N_d^3` with ``kCSF = 1``), and the slowest rows of the Hamiltonian belong to the configurations with the most CSFs. For long lists of configurations with many open shells, where one configuration can have thousands of CSFs, the determinant basis can be faster unless such configurations are removed. ``pconf`` prints a size check before the CSF coefficients are allocated: the largest number of CSFs per configuration and rough times of ``jbasis`` and ``FormH_sym``. If a configuration has more than 1000 CSFs, a warning lists the slowest ``FormH_sym`` rows; check the weights of those configurations. With ``CONF_CSF_NCSF_MAX=N`` the run stops at this point (all ranks, exit code 1) if a configuration has more than ``N`` CSFs. The CSF coefficients are held once per node, in MPI shared memory.
+
+For ``kCSF > 0``, the head of ``CONF.INP`` can contain one more key:
+
+.. code-block::
+
+    Drop= 1e-12            # kCSF>0: stored H elements with |H| <= Drop (off-diagonal) are dropped (default 1e-12; 0 - exact zeros only; <0 - keep all)
+
+The H elements are generated for whole interacting blocks, so many stored values are exact or rounding-level zeros, most of all for ``kCSF = 2``. ``Drop`` removes them before the Davidson procedure; diagonal elements are always kept.
+
+**Level composition** (``kCSF = 2``). ``CSF.RES`` gives for every level the leading CSFs with their jj coupling labels, the weights of the leading nonrelativistic configurations, the composition in the LS and J1j schemes per nonrelativistic configuration, and the effective :math:`L`, :math:`S` with the term of ``FINAL.RES``. The LS and J1j labels are eigenvalues of operators (:math:`L^2`, :math:`S^2`, ...), so they need complete nonrelativistic configurations (all their relativistic configurations in the list). With ``KLSJ = 1``, :math:`\langle S^2 \rangle` and :math:`\langle L^2 \rangle` are taken from this composition (same one-electron matrix elements and radial approximation), and the separate LSJ step is skipped.
+
+Each nonrelativistic configuration is done on one rank, and the configurations go to the ranks by estimated time. A configuration is skipped if its memory estimate exceeds 90% of ``CONF_MAX_BYTES_PER_CPU`` minus the largest resident size of a rank, or its time estimate exceeds ``CONF_CSF_COMP_TMAX``; the whole composition is switched off if the estimate for the slowest rank exceeds ``CONF_CSF_COMP_TTOT``. Skipped configurations are listed in ``CSF.RES``. If the composition is off or does not cover all levels, the LSJ step computes :math:`L`, :math:`S` as for ``kCSF = 0``.
+
+Environment variables for ``kCSF > 0``:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 25 12 63
+
+   * - Variable
+     - Default
+     - Effect
+   * - ``CONF_CSF_NCSF_MAX``
+     - 0 (off)
+     - stop before the CSF coefficients are allocated if a configuration has more than ``N`` CSFs
+   * - ``CONF_CSF_COMP``
+     - 1
+     - ``kCSF = 2``: level composition in ``CSF.RES``; 0 - off; 2 - also the dimension of every LS eigenspace, the time per block and its estimate (time, memory, measured resident size) on stdout, printed by the master in block order after the last block (not printed if they exceed 2 GiB in total)
+   * - ``CONF_CSF_COMP_TTOT``
+     - 1800
+     - ``kCSF = 2``: switch the composition off if its estimated time on the slowest rank exceeds this many seconds (0 - no limit); :math:`L`, :math:`S` then from the LSJ step
+   * - ``CONF_CSF_COMP_TMAX``
+     - 0 (off)
+     - ``kCSF = 2``: skip the composition of blocks whose estimated time exceeds this many seconds (listed in ``CSF.RES``; :math:`L`, :math:`S` then from the LSJ step unless their weight is :math:`\le 10^{-6}`)
+   * - ``CONF_CSF_NTOP``
+     - 5
+     - ``kCSF = 2``: number of leading CSFs and terms per level in ``CSF.RES``; ``<= 0`` - no leading-CSF table (the composition then lists 5 terms)
+   * - ``CONF_CSF_J2_CHECK``
+     - ``FALSE``
+     - print the orthonormality and the :math:`J^2` residual of the CSFs of every configuration class
+
 Bitstring Determinants
 ~~~~~~~~~~~~~~~~~~~~~~
 
-When forming the Hamiltonian matrix, ``pconf`` can represent each determinant as a packed bitstring rather than as a list of orbital indices. This can speed up the determinant comparison step during Hamiltonian construction. ``pconf`` automatically uses the bitstring representation when it reduces total memory usage (i.e., when the number of valence electrons is large enough relative to the number of basis orbitals). The bitstring representation is not available when ``kCSF = 1``.
+When forming the Hamiltonian matrix, ``pconf`` can represent each determinant as a packed bitstring rather than as a list of orbital indices. This can speed up the determinant comparison step during Hamiltonian construction. ``pconf`` automatically uses the bitstring representation when it reduces total memory usage (i.e., when the number of valence electrons is large enough relative to the number of basis orbitals). The bitstring representation is not available when ``kCSF > 0``.
 
 The automatic selection can be overridden with the environment variable ``CONF_USE_BIT_DET``:
 

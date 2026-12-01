@@ -106,6 +106,10 @@ Module conf_init
                 Case('NEMU')
                     Read(val, *) Nemu
                     Call PrintParamI(key, Nemu)
+                Case('DROP')
+                    Read(val, *) Hdrop
+                    Write( *,'(A5,ES9.1)') adjustr(key) // '=', Hdrop
+                    Write(11,'(A5,ES9.1)') adjustr(key) // '=', Hdrop
                 Case('CUT0')
                     Read(val, *) Cut0
                     Call PrintParamR(key, Cut0, '(A5,F8.5)')
@@ -157,7 +161,7 @@ Module conf_init
             '#KRefresh=# recompute H*b every N Davidson iterations (default 20)',      &
             '#KWeights=# 0=do not write CONF.WGT, 1=write (default 0)',                 &
             '#MaxNd0=  # initial Davidson approximation size (default 3000)',           &
-            '#kCSF=    # 0=determinant basis, 1=CSF basis (default 0)',             &
+            '#kCSF=    # 0=dets, 1=CSF partial J**2, 2=CSF subshell+CG (default 0)', &
             '#KHB=     # 0=split H by rows, 1=into blocks for H*v (default 1)']
 
         Open(unit=99, file='ci.in', status='OLD', iostat=err_stat)
@@ -243,7 +247,8 @@ Module conf_init
         Ncpt = 0
         Gnuc = 1.d0
         Qnuc = 1.d0
-        Nemu = 100000
+        Nemu = Huge(1)
+        Hdrop = 1.d-12
 
         Open(unit=10,file='CONF.INP',status='OLD')
         Read(10,'(1X,16A1)') name

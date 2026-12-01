@@ -54,7 +54,8 @@ Program pconf
     ! - - - - - - - - - - - - - - - - - - - - - - - - -
     Use conf_variables
     Use mpi_f08
-    Use csf, Only : jbasis_init, jbasis, nonequiv_conf, formh_sym, unsym, reorder_det
+    Use csf, Only : jbasis_init, jbasis, nonequiv_conf, formh_sym, unsym, restore_det_order, ccj_free, ccj_bytes_rank, &
+                    csf_leading, csf_composition, comp_ls, comp_note
     use determinants, only : Wdet, calcNd0, Dinit, Det_Number, Det_List, Jterm, Rdet, bits_per_int, &
                             Barr, FormBarr, convert_int_rep_to_bit_rep, num_ints_bit_rep
     Use integrals, only : Rint, BuildGauntLUT, BuildHintLUT, BuildHintSLUT, BuildGintHash, BuildGintSHash, BuildISLUT
@@ -71,11 +72,12 @@ Program pconf
 #endif
 
     Integer   :: n, i, ierr, mype, npes, mpierr, threadLevel
-    Integer :: ncsf, nccj, max_ndcs, nbas
+    Integer :: ncsf, max_ndcs, nbas
+    Integer(kind=int64) :: nccj   ! number of CSF coefficients (kCSF>0), can exceed 2**31-1
+    Logical :: ls_from_csf        ! kCSF=2: L, S from csf_composition, lsj skipped
     Integer(kind=int64) :: start_time, mem_int, mem_bit
     Character(Len=255)  :: strfmt
     Character(Len=16)   :: timeStr, memStr1, memStr2
-    Integer, Allocatable, Dimension(:,:) :: Iarr_orig
     Real(dp), Allocatable, Dimension(:) :: xj, xl, xs
 
     Logical :: use_bit_rep = .false., mem_check_passed = .false., shouldForceBitDet, bitDetEnvSet
@@ -144,6 +146,18 @@ Program pconf
     End If
 
      Call MPI_Bcast(kCSF, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, mpierr)
+     ! kCSF: 0 = determinants, 1 = CSFs by partial J**2 diagonalization, 2 = CSFs from coupled subshell states
+     If (kCSF < 0 .or. kCSF > 2) Then
+        If (mype == 0) Then
+            Write(strfmt,'(A,I0,A)') 'ERROR: kCSF=', kCSF, ' is not allowed; use 0 (determinants), 1 or 2 (CSFs)'
+            Write( *,'(A)') Trim(strfmt)
+            Write(11,'(A)') Trim(strfmt)
+            Close(11)
+        End If
+        Call MPI_Finalize(mpierr)
+        If (mype == 0) Error Stop 1
+        Stop
+     End If
      If (kCSF > 0) Then
         Call jbasis_init ! broadcasting/allocating for jbasis
         call jbasis(Nc,ncsf,nccj,max_ndcs,mype,npes) ! List of configuration state functions (CSF)
@@ -201,7 +215,7 @@ Program pconf
             Do n=1,Nemu
                 Ndemu=Ndemu+Ndc(n)
             End Do
-            strfmt = '(4x,"(!) Regime Emu: Nemu =",I5,2X,"Ndemu =",I11)'
+            strfmt = '(4x,"(!) Regime Emu: Nemu =",I7,2X,"Ndemu =",I11)'
             Write( 6,strfmt) Nemu,Ndemu
             Write(11,strfmt) Nemu,Ndemu
         End If
@@ -276,8 +290,25 @@ Program pconf
             Deallocate(ArrB)
             Allocate(ArrB(Nd, Nlv))
         End If
+        ! kCSF=2: leading CSFs of the levels with their coupling labels (master), and their LS/J1j
+        ! composition (collective: blocks shared among the ranks), before the shell order is restored
+        If (kCSF == 2) Then
+            If (mype == 0) Call csf_leading(ncsf, Nc)
+            Call csf_composition(ncsf, Nc, mype, npes)
+        End If
         If (mype == 0) Then
             Call unsym(ncsf,Nc,nccj)
+            ! back to the determinant order of CONF.INP, which pdtm rebuilds (ArrB rows are permuted)
+            Call restore_det_order
+        End If
+        ! collective: the shared ccj window is freed on every node
+        Call ccj_free
+        If (mype == 0) Then
+            ! CONF.DET was written in the permuted order before jbasis; rewrite it in the CONF.INP order
+            If (Allocated(Iarr)) Deallocate(Iarr)
+            Allocate(Iarr(Ne,Nd))
+            Call Det_List(Iarr)
+            Call Wdet('CONF.DET')
             Call WriteXIJ
         End If
     End If
@@ -304,13 +335,37 @@ Program pconf
         End Block
     End If
 
-    ! Call LSJ routines if kLSJ=1
+    ! Call LSJ routines if kLSJ=1.
+    ! kCSF=2: csf_composition has already computed <L^2>, <S^2> of the levels in the CSF basis, with the
+    ! one-electron elements and radial approximation of lsj, so lsj is skipped. lsj runs as before if
+    ! the composition did not give all Nlv levels (comp_note says why).
     If (KLSJ == 1) Then
-        Call AllocateLSJArrays(mype)
-        If (mype == 0) Call Rdet('CONF.DET')
-        Call MPI_Barrier(MPI_COMM_WORLD, mpierr)
-        Call InitLSJ(mype)
-        Call lsj(ArrB,xj,xl,xs,mype,npes)
+        ls_from_csf = .False.
+        If (mype == 0 .and. kCSF == 2) Then
+            If (Allocated(comp_ls)) ls_from_csf = (Size(comp_ls, 2) == Nlv)
+        End If
+        Call MPI_Bcast(ls_from_csf, 1, MPI_LOGICAL, 0, MPI_COMM_WORLD, mpierr)
+        If (ls_from_csf) Then
+            If (mype == 0) Then
+                Xl(1:Nlv) = comp_ls(1,1:Nlv)
+                Xs(1:Nlv) = comp_ls(2,1:Nlv)
+                Xj(1:Nlv) = Tj(1:Nlv)
+                Write( *,'(4X,A)') 'kCSF=2: L, S taken from the CSF composition (CSF.RES); lsj skipped'
+                Write(11,'(4X,A)') 'kCSF=2: L, S taken from the CSF composition (CSF.RES); lsj skipped'
+            End If
+        Else
+            If (mype == 0 .and. kCSF == 2) Then
+                If (Allocated(comp_ls)) comp_note = 'fewer levels in CONF.WFS than Nlv'
+                If (Len_Trim(comp_note) == 0) comp_note = 'no CSF composition'
+                Write( *,'(4X,A)') 'kCSF=2: L, S from lsj ('//Trim(comp_note)//')'
+                Write(11,'(4X,A)') 'kCSF=2: L, S from lsj ('//Trim(comp_note)//')'
+            End If
+            Call AllocateLSJArrays(mype)
+            If (mype == 0) Call Rdet('CONF.DET')
+            Call MPI_Barrier(MPI_COMM_WORLD, mpierr)
+            Call InitLSJ(mype)
+            Call lsj(ArrB,xj,xl,xs,mype,npes)
+        End If
     End If
     
     ! Print table of final results and total computation time
@@ -339,7 +394,7 @@ Contains
         Character(Len=64) :: strfmt
         Character(Len=4) :: version
 
-        version = '9.3'
+        version = '9.4'
         Select Case(type_real)
         Case(sp)
             strfmt = '(4X,"Program pconf v'// Trim(AdjustL(version)) //' with single precision")'
@@ -383,8 +438,9 @@ Contains
 
         ! ksym determines whether CSFs are used in the CI calculation
         ! ksym=0 - CSFs will not be used
-        ! ksym=1 - CSFs will be used
-        Write( 6,'(/4X,"kCSF = (0-do not use CSFs, 1-use CSFs) ",I1)') kCSF
+        ! ksym=1 - CSFs will be used, J**2 eigenvectors by partial diagonalization (DSYEVX)
+        ! ksym=2 - CSFs will be used, built from subshell states coupled with Clebsch-Gordan coefficients
+        Write( 6,'(/4X,"kCSF = (0-no CSFs, 1-CSFs partial J**2, 2-CSFs subshell+CG) ",I1)') kCSF
 
         ! Read configurations from file CONF.INP
         Call ReadConfigurations
@@ -969,6 +1025,7 @@ Contains
         Call MPI_Bcast(nrd, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, mpierr)
         Call MPI_Bcast(Nc, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, mpierr)
         Call MPI_Bcast(Nemu, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, mpierr)
+        Call MPI_Bcast(Hdrop, 1, MPI_DOUBLE_PRECISION, 0, MPI_COMM_WORLD, mpierr)
         Call MPI_Bcast(Ndemu, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, mpierr)
         Call MPI_Bcast(Nd, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, mpierr)
         Call MPI_Bcast(Ne, 1, MPI_INTEGER, 0, MPI_COMM_WORLD, mpierr)
@@ -1103,7 +1160,8 @@ Contains
 
         Call calcMemFormHArrays
         If (kCSF > 0) Then
-            Call FormattedMemSize(memFormH + int(nccj, int64) * 8_int64, memStr)
+            ! ccj_bytes_rank: the largest per-rank share of the CSF coefficients (one copy per node, in MPI shared memory)
+            Call FormattedMemSize(memFormH + ccj_bytes_rank, memStr)
         Else
             Call FormattedMemSize(memFormH, memStr)
         End If
@@ -1111,11 +1169,13 @@ Contains
                             Trim(memStr), ' per rank'
         
         memEstimate = memFormH + memStaticArrays
-    
+        ! The CSF coefficients stay allocated until unsym, after Davidson, so they count like static arrays
+        If (kCSF > 0) memEstimate = memEstimate + ccj_bytes_rank
+
         ! Vectors for H*v: full-length col_in and col_out, or with block partitioning up to four blocks of ~Nd/q
         mem_mv = bytesReal * Nd * 2_int64
         If (KHB == 1 .and. H2DBlocks(npes) > 1) mem_mv = bytesReal * 4_int64 * (Nd / H2DBlocks(npes))
-
+    
         ! ArrB, B2, B1_loc distributed: each rank holds ~Nd/npes rows.
         mem = bytesReal * (Nd/npes) * IPlv & ! ArrB (distributed ~Nd/npes rows per rank)
             + bytesReal * (Nd/npes) * Nlv  & ! stored H*b (distributed)
@@ -2867,9 +2927,16 @@ Contains
         Integer :: i, n, ierr, mype, mpierr
         Real(type_real), Allocatable :: col(:)
 
+        ! kCSF>0: the vectors are in the CSF basis and go to CONF.WFS, as in FormB/WriteXIJ (davidson.f90);
+        ! unsym and, for kCSF=2, csf_leading/csf_composition read them from there, and CONF.XIJ is written
+        ! in the determinant basis after unsym. (Before, they went to CONF.XIJ here, so the stages after
+        ! Davidson used the last periodic FormB save in CONF.WFS.)
         If (mype == 0) Then
-            ! open(unit=17,file='CONF.XIJ',status='OLD',form='UNFORMATTED')
-            Open(unit=17,file='CONF.XIJ',status='UNKNOWN',form='UNFORMATTED')
+            If (kCSF == 0) Then
+                Open(unit=17,file='CONF.XIJ',status='UNKNOWN',form='UNFORMATTED')
+            Else
+                Open(unit=17,file='CONF.WFS',status='UNKNOWN',form='UNFORMATTED')
+            End If
         End If
 
         ! J_av needs each full column on every rank, so determinant mode gathers to all ranks.
@@ -2896,7 +2963,11 @@ Contains
         Deallocate(col)
 
         If (mype==0) Then
-            Print*, 'Final CONF.XIJ has been written'
+            If (kCSF == 0) Then
+                Print*, 'Final CONF.XIJ has been written'
+            Else
+                Print*, 'Final CONF.WFS has been written'
+            End If
             close(unit=17)
         End If
 
@@ -3496,20 +3567,20 @@ Contains
 
         If (kCSF > 0) Then
             strfmt = '(" Energy levels for ",16A1," (Nc=",I7," Nd=",I9," nbas=", &
-                        I9," Nemu=",I5,")",/" Interaction: ",A7,"; Effective integrals: ",A3, &
+                        I9," Nemu=",I7,")",/" Interaction: ",A7,"; Effective integrals: ",A3, &
                         "; Symmetry: ",A3,/"  N",9X,"JTOT",12X,"EV",15X,"ET",8X,"DEL(CM**-1)")'
             Write( 6,strfmt) name,Nc,Nd,nbas,Nemu,stint(kbrt+1),stpt(ksig+1),stsym(k)
             Write(11,strfmt) name,Nc,Nd,nbas,Nemu,stint(kbrt+1),stpt(ksig+1),stsym(k)
         Else If (Ksig*Kdsig == 0) Then
             ! Pure CI: print Nc, Nd, Gj
-            strfmt = '(4X,"Energy levels (",A7," Nc=",I7," Nd=",I9," Nemu=",I5,"); Gj =",F7.4, &
+            strfmt = '(4X,"Energy levels (",A7," Nc=",I7," Nd=",I9," Nemu=",I7,"); Gj =",F7.4, &
                         /4X,"N",6X,"JTOT",12X,"EV",16X,"ET",9X,"DEL(CM**-1)")'
             Write( 6,strfmt) stecp(ist),Nc,Nd,Nemu,Gj
             Write(11,strfmt) stecp(ist),Nc,Nd,Nemu,Gj
         Else
             ! CI+all-order/CI+MBPT: print E_0, Kexn, Nc, Nd, Gj
             strfmt = '(4X,"Energy levels ",A7,", Sigma(E =",F10.4,") extrapolation var.", &
-                    I2,/4X,"(Nc=",I7," Nd=",I9," Nemu=",I5,"); Gj =",F7.4,/4X,"N",6X,"JTOT",12X, &
+                    I2,/4X,"(Nc=",I7," Nd=",I9," Nemu=",I7,"); Gj =",F7.4,/4X,"N",6X,"JTOT",12X, &
                     "EV",16X,"ET",9X,"DEL(CM**-1)")'
             Write( 6,strfmt) stecp(ist),E_0,Kexn,Nc,Nd,Nemu,Gj
             Write(11,strfmt) stecp(ist),E_0,Kexn,Nc,Nd,Nemu,Gj
