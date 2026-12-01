@@ -1133,6 +1133,12 @@ Contains
         If (Ksig /= 0) memFormH = memFormH+sizeof(Rint2S)+sizeof(Dint2S)+sizeof(Eint2S) &
             + sizeof(Iint1S)+sizeof(Iint2S)+sizeof(Iint3S) &
             + sizeof(Rsig)+sizeof(Dsig)+sizeof(Esig)+sizeof(IntOrdS)
+        ! Lookup tables and hashes built in InitFormH; the K_is and Ksig ones exist only with those options
+        memFormH = memFormH + sizeof(GauntLUT) + sizeof(HintLUT) &
+            + sizeof(GintHashPos) + sizeof(GintHashIac) + sizeof(GintHashIbd)
+        If (K_is /= 0) memFormH = memFormH + sizeof(ISLUT)
+        If (Ksig /= 0) memFormH = memFormH + sizeof(HintSPosLUT) &
+            + sizeof(GintSHashPos) + sizeof(GintSHashIac) + sizeof(GintSHashIbd)
     End Subroutine calcMemFormHArrays
 
     Subroutine calcMemReqs
@@ -1286,7 +1292,6 @@ Contains
             Call MPI_Bcast(R_is, num_is, mpi_type2_real, 0, MPI_COMM_WORLD, mpierr)
             Call MPI_Bcast(I_is, num_is, MPI_INTEGER, 0, MPI_COMM_WORLD, mpierr)
             Call BuildISLUT
-            memFormH = memFormH + sizeof(ISLUT)
         End If
         If (Ksig /= 0) Then
             Call MPI_Bcast(Scr, 10, mpi_type2_real, 0, MPI_COMM_WORLD, mpierr)
@@ -1301,17 +1306,12 @@ Contains
             Call MPI_Bcast(Eint2S, NgintS, mpi_type2_real, 0, MPI_COMM_WORLD, mpierr)
             Call MPI_Bcast(IntOrdS, Nx*Nx, MPI_INTEGER, 0, MPI_COMM_WORLD, mpierr)
             Call BuildHintSLUT
-            memFormH = memFormH + sizeof(HintSPosLUT)
             Call BuildGintSHash
-            memFormH = memFormH + sizeof(GintSHashPos) + sizeof(GintSHashIac) + sizeof(GintSHashIbd)
         End If
 
         Call BuildGauntLUT
-        memFormH = memFormH + sizeof(GauntLUT)
         Call BuildHintLUT
-        memFormH = memFormH + sizeof(HintLUT)
         Call BuildGintHash
-        memFormH = memFormH + sizeof(GintHashPos) + sizeof(GintHashIac) + sizeof(GintHashIbd)
     End subroutine InitFormH
 
     Subroutine FormH(npes, mype)
@@ -3639,7 +3639,8 @@ Contains
         Character(Len=512) :: strfmt, strfmt2, strconfig, strconfig2, strsp
         Character(Len=64), Allocatable, Dimension(:,:) :: strcsave
         Character(Len=3) :: strc, strq
-        Character(Len=6) :: strterm, strconverged
+        Character(Len=7) :: strterm
+        Character(Len=6) :: strconverged
         Integer, Dimension(33)  ::  nnn, nqq 
         Character(Len=1), Dimension(33):: lll
         Character(Len=5) :: strgf, strconfadd2
@@ -3829,7 +3830,7 @@ Contains
                     Write(99, '(A)') &
                         '  n' // '   ' // &
                         repeat(' ', max(0, maxlenconfig-3)) // 'conf' // &
-                        '  term' // &
+                        '   term' // &
                         '     E_n (a.u.)' // &
                         '   DEL (cm^-1)' // &
                         '     S' // '     L' // '     J' // &
@@ -4059,7 +4060,7 @@ Contains
 
     End Subroutine PrintWeights
 
-    Character(Len=6) Function term(L, S, J)
+    Character(Len=7) Function term(L, S, J)
         ! This function returns the term, given L, S and J
         Implicit None
         Real(dp), Intent(In) :: L, S, J
@@ -4102,15 +4103,12 @@ Contains
             strl = '>'    
         End Select
 
+        ! I0 so that two-digit multiplicities and J values are written instead of '*'
         If (mod(Ne,2) == 0) Then
-          Write(term, '(I1,A,I1)') is, strl, ij
+          Write(term, '(I0,A,I0)') is, strl, ij
         Else
-          If (ij < 10) Then
-             Write(term, '(I1,A,I1,A2)') is, strl, ij,'/2'
-          Else
-             Write(term, '(I1,A,I2,A2)') is, strl, ij,'/2'
-          EndIf 
-        End If  
+          Write(term, '(I0,A,I0,A2)') is, strl, ij, '/2'
+        End If
 
     End Function term
 

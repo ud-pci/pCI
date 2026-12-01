@@ -20,6 +20,7 @@ the script 'basis.py" can be used instead.
 
 """
 import re
+import csv
 import yaml
 import sys
 import os
@@ -36,25 +37,18 @@ def read_yaml(filename):
 
     return config
 
-def parse_final_res():
-    f = open('FINAL.RES', 'r')
-    lines = f.readlines()
-    f.close()
-
-    energies_ev = []
+def parse_pconf_csv():
+    """Return the configuration, term and energy (as printed, i.e. -E in a.u.) of each level in pconf.csv."""
     main_confs = []
     terms_list = []
-    for line in lines[1:]:
-        ls = ['s', 'p', 'd', 'f', 'g', 'h', 'i']
-        confs = [conf for conf in line.split('  ') if any(l in conf for l in ls)]
-        Ls = ['S', 'P', 'D', 'F', 'G', 'H', 'I']
-        terms = [term for term in line.split('  ') if any(L in term for L in Ls)]
-        nums = [num for num in line.split('  ') if '.' in num]
-        energies_ev.append(nums[0])
-        main_confs.append(confs[0])
-        terms_list.append(terms[0])
+    energies = []
+    with open('pconf.csv', newline='') as f:
+        for row in csv.DictReader(f):
+            main_confs.append(row['configuration'])
+            terms_list.append(row['term'])
+            energies.append(row['energy_au'])
 
-    return main_confs, terms_list, energies_ev
+    return main_confs, terms_list, energies
 
 def get_radius():
     f = open('0/basis/HFD2.RES', 'r') # TODO - default 0 directory, change to be dynamic and check all radii in HFD.RES
@@ -87,28 +81,41 @@ if __name__ == "__main__":
     program = input("Enter program you want to run (basis, ci, analysis): ")
 
     if program == 'analysis':  
-        directory = input("Enter directory to analyze: ")
+        # Several directories (e.g. both parities) can be given, separated by spaces;
+        # the ground state for the CSV is the lowest level among all of them
+        directories = input("Enter directory (or directories) to analyze: ").split()
         if K_is != 0:
             step_size = C_is/2
             c_list = [-C_is, -C_is/2, 0, C_is/2, C_is] 
 
-            # Parse FINAL.RES files in IS directories for energies 
-            energies = []
-            for c in c_list:
-                dir_path = os.getcwd()
-                dir_prefix = ''
-                if c < 0:
-                    dir_prefix = 'minus' 
-                elif c > 0:
-                    dir_prefix = 'plus'
-                else:
+            # Read pconf.csv in IS directories for energies; levels of all directories are concatenated
+            energies = [[] for c in c_list]
+            main_confs = []
+            terms_list = []
+            for directory in directories:
+                for ic, c in enumerate(c_list):
+                    dir_path = os.getcwd()
                     dir_prefix = ''
-                dir_name = dir_path + '/' + dir_prefix+str(abs(c))+'/'+directory
-                os.chdir(dir_name)
-                print(dir_name)
-                main_confs, terms_list, energies_ev = parse_final_res()
-                energies.append(energies_ev)
-                os.chdir('../../')
+                    if c < 0:
+                        dir_prefix = 'minus' 
+                    elif c > 0:
+                        dir_prefix = 'plus'
+                    else:
+                        dir_prefix = ''
+                    dir_name = dir_path + '/' + dir_prefix+str(abs(c))+'/'+directory
+                    os.chdir(dir_name)
+                    print(dir_name)
+                    confs_dir, terms_dir, energies_ev = parse_pconf_csv()
+                    energies[ic] += energies_ev
+                    if c == 0:
+                        main_confs += confs_dir
+                        terms_list += terms_dir
+                    os.chdir('../../')
+
+            # pconf.csv prints -E (positive binding energies), so convert to E before differentiating:
+            # the coefficients are then K = dE/dc (times 5/(6R^2) for K_fs), 
+            # and a transition's coefficient is K(upper) - K(lower)
+            energies = [[-float(e) for e in row] for row in energies]
 
             # calculate 2-point and 4-point derivatives and isotope coefficients (K_fs, K_sms, K_nms, K_ms)
             points = [1, -8, 0, 8, -1] 
@@ -148,7 +155,7 @@ if __name__ == "__main__":
                 conf_len = len(reduce(lambda x, y: x if len(x) > len(y) else y, main_confs))
                 f.write('conf.'.rjust(conf_len, ' ') + ' ' + 'term' + '  ')
                 for c in c_list:
-                    f.write(str(c).rjust(len(energies[0][0]), ' ') + '  ')
+                    f.write(str(c).rjust(len(f'{energies[0][0]:.8f}'), ' ') + '  ')
                 f.write('4pt deriv'.rjust(11, ' '))
                 if K_is == 1: 
                     f.write('K_fs'.rjust(13, ' '))
@@ -168,7 +175,7 @@ if __name__ == "__main__":
                 for num_energy in range(len(energies[0])): # runs over the total number of energy levels
                     f.write(main_confs[num_energy].rjust(conf_len, ' ') + '  ' + terms_list[num_energy].strip() + '  ')
                     for num_energy2 in range(len(energies)): # runs over the 5 c_is values
-                        f.write(str(energies[num_energy2][num_energy]) + '  ')
+                        f.write(f'{energies[num_energy2][num_energy]:.8f}' + '  ')
                     f.write('{: .8f}'.format(derivatives[num_energy]) + '  ')
                     f.write('{: .8f}'.format(K_ishift[num_energy]) + '  ')
                     f.write('{: .8f}'.format(zero_plus1[num_energy]) + '  ')
@@ -179,6 +186,19 @@ if __name__ == "__main__":
                     f.write('\n')
 
             f.close()
+
+            # Configuration, term and coefficient of each level relative to the ground state,
+            # i.e. the coefficient of the transition from the ground state (lowest energy at c = 0)
+            coef_name = {1: 'K_fs (GHz/fm^2)', 2: 'K_sms (GHz*amu)', 3: 'K_nms (GHz*amu)', 4: 'K_ms (GHz*amu)'}[K_is]
+            i_ground = min(range(len(energies[2])), key=lambda i: energies[2][i])
+            csv_name = f'is{C_is}.csv'
+            with open(csv_name, 'w', newline='') as f:
+                writer = csv.writer(f)
+                writer.writerow(['configuration', 'term', coef_name])
+                for conf, term, coef in zip(main_confs, terms_list, K_ishift):
+                    writer.writerow([conf.strip(), term.strip(), f'{coef - K_ishift[i_ground]:.8f}'])
+            print(f'ground state: {main_confs[i_ground].strip()} {terms_list[i_ground].strip()}')
+            print(f'{filename} and {csv_name} written')
             print('analysis complete')
             sys.exit()
         else:
@@ -189,7 +209,7 @@ if __name__ == "__main__":
             dir_path = os.getcwd()
             for dir_name in ['EVEN','ODD']:
                 os.chdir(dir_name)
-                conf, term, energy_ev = parse_final_res()
+                conf, term, energy_ev = parse_pconf_csv()
                 for nlevel in range(len(conf)):
                     confs.append(conf[nlevel])
                     terms.append(term[nlevel])

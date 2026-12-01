@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - pconf v9.4 - CSF basis: kCSF=1 now computes only the lowest eigenpairs of J^2 (same CSF space, less memory); new kCSF=2 (CSFs from subshell states coupled with Clebsch-Gordan coefficients; level composition in LS and J1j coupling written to CSF.RES); faster FormH_sym; CSF coefficients held once per node; new CONF.INP key Drop; see docs/pci/pconf.rst
 - csf.f90, pconf.F90 - fixes for kCSF>0: wrong CSFs for configuration classes with two pairs of same-type shells; determinant order in CONF.DET/CONF.XIJ did not match CONF.INP (wrong pdtm results); output used the last periodic vectors instead of the converged ones; overflow of the CSF coefficient count above 2**31-1
 - docs/pci/pconf.rst - kCSF=1, 2: new subsection CSF Basis (size check, Drop key, level composition, environment variables)
+- pconf.F90 - optimize LSJ calculation by screening each pair of configurations once instead of once per determinant
+- pconf.F90 - make the term column one character wider, so terms like 4K11/2 no longer run into the configuration
 
 ## [1.4.0] - 2026-07-31
 - pconf v9.0 - distributed Davidson diagonalization: Hamiltonian and working arrays distributed across all MPI ranks; integral lookups optimized in Hamiltonian construction
