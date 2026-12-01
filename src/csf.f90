@@ -2297,8 +2297,8 @@ Contains
                 s1 = gst(gq)
                 mg = gln(gq)
                 Allocate(tt(nn_,mg), bb(mg,mg), ev(mg))
-                Call DGEMM('N', 'N', nn_, mg, nn_, 1.d0, aop, nn_, v(1,s1), nn_, 0.d0, tt, nn_)
-                Call DGEMM('T', 'N', mg, mg, nn_, 1.d0, v(1,s1), nn_, tt, nn_, 0.d0, bb, mg)
+                Call DGEMM('N', 'N', nn_, mg, nn_, 1.d0, aop, nn_, v(:,s1:), nn_, 0.d0, tt, nn_)
+                Call DGEMM('T', 'N', mg, mg, nn_, 1.d0, v(:,s1:), nn_, tt, nn_, 0.d0, bb, mg)
                 lwork = -1
                 Allocate(work(1))
                 Call DSYEV('V', 'U', mg, bb, mg, ev, work, lwork, info)
@@ -2308,7 +2308,7 @@ Contains
                 Call DSYEV('V', 'U', mg, bb, mg, ev, work, lwork, info)
                 Deallocate(work)
                 If (info /= 0) Write(*,'(4X,A,I0)') 'WARNING: csf_composition: DSYEV info = ', info
-                Call DGEMM('N', 'N', nn_, mg, mg, 1.d0, v(1,s1), nn_, bb, mg, 0.d0, tt, nn_)
+                Call DGEMM('N', 'N', nn_, mg, mg, 1.d0, v(:,s1:), nn_, bb, mg, 0.d0, tt, nn_)
                 v(:,s1:s1+mg-1) = tt
                 ! clusters of equal eigenvalue (distinct values differ by >= 3)
                 i0 = 1
@@ -3201,7 +3201,7 @@ Contains
                             End Do
                             If (sp == 2 .and. nct > 0 .and. srcq(isrc) >= tq) Then
                                 ! linear term C_tb^T (O_z C_sa): rows of tb, columns of sa
-                                Call DGEMM('T', 'T', nct, ncia, ndb, 4.d0, ccj_module(iplace_cj(nc_neq(tcf))+1), &
+                                Call DGEMM('T', 'T', nct, ncia, ndb, 4.d0, ccj_module(iplace_cj(nc_neq(tcf))+1:), &
                                            ndb, x(soff(isrc)+1,1,op_), totc, 1.d0, &
                                            opf(cfg_off(q0+tq)+1,ra+1,op_), nbk)
                             End If
@@ -3232,7 +3232,7 @@ Contains
                             End Do
                             If (sp == 2 .and. nct > 0 .and. srcq(isrc) >= tq) Then
                                 rt = cfg_off(q0+tq) - gs(gq)
-                                Call DGEMM('T', 'T', nct, ncia, ndb, 4.d0, ccj_module(iplace_cj(nc_neq(tcf))+1), &
+                                Call DGEMM('T', 'T', nct, ncia, ndb, 4.d0, ccj_module(iplace_cj(nc_neq(tcf))+1:), &
                                            ndb, xc(coff(isrc)+1,1,op_-2), totg, 1.d0, opg(goff(gq)+rt+1+ra*ldg,op_), ldg)
                             End If
                         End Do
@@ -3244,7 +3244,7 @@ Contains
                             Call DGEMM('N', 'T', nct, nct, ndb, fac, xj(1,1,op_-4), nct, xj(1,1,op_-4), nct, &
                                        1.d0, opg(goff(gq)+rt+1+rt*ldg,op_), ldg)
                             If (sp == 2) Call DGEMM('T', 'T', nct, nct, ndb, 4.d0, &
-                                ccj_module(iplace_cj(nc_neq(tcf))+1), ndb, xj(1,1,op_-4), nct, 1.d0, &
+                                ccj_module(iplace_cj(nc_neq(tcf))+1:), ndb, xj(1,1,op_-4), nct, 1.d0, &
                                 opg(goff(gq)+rt+1+rt*ldg,op_), ldg)
                         End Do
                     End If
