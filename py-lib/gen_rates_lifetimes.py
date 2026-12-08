@@ -191,9 +191,9 @@ def _fmt_plain(value, n_dec):
 def format_wavelength(wl, unc, show_upper_bound=True):
     """
     Wavelength display (nm).
-      - 1 sig fig in uncertainty
-      - Primary: decimal (e.g. 454.9813(2))
-      - Exception: scientific when unc > 950 nm (e.g. 2.37(1)E+05)
+      - 2 sig figs in uncertainty
+      - Primary: decimal (e.g. 454.98132(21))
+      - Exception: scientific when unc > 950 nm (e.g. 2.370(13)E+05)
       - When unc > wl and show_upper_bound=True: <(wl + unc)
       - When unc > wl and show_upper_bound=False: value(unc) as usual
     """
@@ -201,7 +201,7 @@ def format_wavelength(wl, unc, show_upper_bound=True):
         return str(_round_half_up(wl, 4))
 
     unc_exp = math.floor(math.log10(abs(unc)))
-    n_dec   = -(unc_exp)        # 1 sig fig: last digit at unc_exp
+    n_dec   = -(unc_exp - 1)    # 2 sig figs
 
     if unc > wl and show_upper_bound:
         upper = wl + unc
@@ -215,10 +215,10 @@ def format_wavelength(wl, unc, show_upper_bound=True):
     if unc > 950:
         exp  = math.floor(math.log10(abs(wl)))
         sign = "+" if exp >= 0 else "-"
-        coefficient_str = format_with_uncertainty(wl / 10**exp, unc / 10**exp, n_sig_figs=1)
+        coefficient_str = format_with_uncertainty(wl / 10**exp, unc / 10**exp, n_sig_figs=2)
         return f"{coefficient_str}E{sign}{abs(exp):02d}"
 
-    return format_with_uncertainty(wl, unc, n_sig_figs=1)
+    return format_with_uncertainty(wl, unc, n_sig_figs=2)
 
 
 def format_matrix_element(me, unc, show_upper_bound=True):
@@ -287,7 +287,7 @@ def format_rate_scientific(value, unc, show_upper_bound=True):
 def format_branching_ratio(B, unc, show_upper_bound=True):
     """
     Branching ratio display (dimensionless, in [0, 1]).
-      - 2 sig figs in uncertainty (1 sig fig when unc < 1e-10)
+      - 2 sig figs in uncertainty
       - Primary: decimal, no exceptions
       - When unc > 0 but rounds to zero: shows (0) explicitly
       - When unc > B and show_upper_bound=True: <(B + unc), capped at <1
@@ -298,9 +298,8 @@ def format_branching_ratio(B, unc, show_upper_bound=True):
             upper = unc
             if upper >= 1.0:
                 return "<1"
-            n_sig_z     = 1 if unc < 1e-10 else 2
             upper_exp   = math.floor(math.log10(abs(upper)))
-            upper_n_dec = -(upper_exp - (n_sig_z - 1))
+            upper_n_dec = -(upper_exp - 1)
             return f"<{format(_round_half_up(upper, upper_n_dec), 'f').rstrip('0').rstrip('.')}"
         return "0.0"
 
@@ -310,16 +309,15 @@ def format_branching_ratio(B, unc, show_upper_bound=True):
         val_exp = math.floor(math.log10(abs(B)))
         return format(_round_half_up(B, min(-(val_exp - 1), 15)), 'f')
 
-    n_sig   = 1 if unc < 1e-10 else 2
     unc_exp = math.floor(math.log10(abs(unc)))
-    n_dec   = -(unc_exp - (n_sig - 1))
+    n_dec   = -(unc_exp - 1)    # 2 sig figs
 
     if unc > B and show_upper_bound:
         upper = B + unc
         if upper >= 1.0:
             return "<1"
         upper_exp   = math.floor(math.log10(abs(upper))) if upper > 0 else 0
-        upper_n_dec = -(upper_exp - (n_sig - 1))
+        upper_n_dec = -(upper_exp - 1)
         return f"<{format(_round_half_up(upper, upper_n_dec), 'f').rstrip('0').rstrip('.')}"
 
     if n_dec <= 0:
@@ -328,10 +326,18 @@ def format_branching_ratio(B, unc, show_upper_bound=True):
         u = int(_round_half_up(unc / scale, 0)) * scale
         return f"{v}({u})"
 
-    n_dec   = min(n_dec, 15)
-    val_str = format(_round_half_up(B, n_dec), 'f')
+    # Cap stays within Decimal's 28-digit precision so tiny uncertainties keep 2 digits
+    n_dec   = min(n_dec, 27)
     unit    = 10.0 ** (-n_dec)
     u_int   = int(_round_half_up(unc / unit, 0))
+
+    # Rounding can push u_int to 3 digits (e.g. 0.0999 rounds to 100)
+    while u_int >= 100 and n_dec > 0:
+        n_dec -= 1
+        unit   = 10.0 ** (-n_dec)
+        u_int  = int(_round_half_up(unc / unit, 0))
+
+    val_str = format(_round_half_up(B, n_dec), 'f')
 
     if u_int == 0:
         return f"{val_str}(0)"
