@@ -1069,13 +1069,11 @@ Contains
         Implicit None
 
         memFormH = 0_int64
-        memFormH = sizeof(Rint1)+sizeof(Rint2)+sizeof(Iint1)+sizeof(Iint2)+sizeof(Iint3)+sizeof(Iarr) &
-            + sizeof(IntOrd)
+        memFormH = sizeof(Rint1)+sizeof(Rint2)+sizeof(Iint1)+sizeof(Iarr)+sizeof(IntOrd)
         if (use_bit_rep) memFormH = memFormH + sizeof(Barr)
         If (K_is /= 0) memFormH = memFormH+sizeof(R_is)+sizeof(I_is)
         If (Ksig /= 0) memFormH = memFormH+sizeof(Rint2S)+sizeof(Dint2S)+sizeof(Eint2S) &
-            + sizeof(Iint1S)+sizeof(Iint2S)+sizeof(Iint3S) &
-            + sizeof(Rsig)+sizeof(Dsig)+sizeof(Esig)+sizeof(IntOrdS)
+            + sizeof(Iint1S)+sizeof(Rsig)+sizeof(Dsig)+sizeof(Esig)+sizeof(IntOrdS)
         ! Lookup tables and hashes built in InitFormH; the K_is and Ksig ones exist only with those options
         memFormH = memFormH + sizeof(GauntLUT) + sizeof(HintLUT) &
             + sizeof(GintHashPos) + sizeof(GintHashIac) + sizeof(GintHashIbd)
@@ -1247,11 +1245,15 @@ Contains
             Call MPI_Bcast(IntOrdS, Nx*Nx, MPI_INTEGER, 0, MPI_COMM_WORLD, mpierr)
             Call BuildHintSLUT
             Call BuildGintSHash
+            ! Index arrays are no longer needed once the hash is built
+            If (Allocated(Iint2S)) Deallocate(Iint2S, Iint3S)
         End If
 
         Call BuildGauntLUT
         Call BuildHintLUT
         Call BuildGintHash
+        ! Index arrays are no longer needed once the hash is built
+        If (Allocated(Iint2)) Deallocate(Iint2, Iint3)
     End subroutine InitFormH
 
     Subroutine FormH(npes, mype)
@@ -1628,7 +1630,6 @@ Contains
                                                     Trim(AdjustL(counterStr)) // ' elements'
                         Write(*,'(4X,A)') 'Memory: (HamiltonianTotal='// trim(memStr3)//', HamiltonianMaxMemPerCore='// &
                                             trim(memStr2)//')'
-                        Call FormattedMemSize(maxmem_csr, memStr2)
                         Write(*,'(A)') 'SUMMARY - (peak = '// trim(memStr) // ', static = ' // trim(memStr4) & 
                                             // ', davidson = ' // trim(memStr5) // ', Hamiltonian = ' // trim(memStr2) // ')'
                         If (memTotalPerCPU /= 0) Then

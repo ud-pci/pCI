@@ -191,9 +191,9 @@ def _fmt_plain(value, n_dec):
 def format_wavelength(wl, unc, show_upper_bound=True):
     """
     Wavelength display (nm).
-      - 1 sig fig in uncertainty
-      - Primary: decimal (e.g. 454.9813(2))
-      - Exception: scientific when unc > 950 nm (e.g. 2.37(1)E+05)
+      - 2 sig figs in uncertainty
+      - Primary: decimal (e.g. 454.98132(21))
+      - Exception: scientific when unc > 950 nm (e.g. 2.370(13)E+05)
       - When unc > wl and show_upper_bound=True: <(wl + unc)
       - When unc > wl and show_upper_bound=False: value(unc) as usual
     """
@@ -201,7 +201,7 @@ def format_wavelength(wl, unc, show_upper_bound=True):
         return str(_round_half_up(wl, 4))
 
     unc_exp = math.floor(math.log10(abs(unc)))
-    n_dec   = -(unc_exp)        # 1 sig fig: last digit at unc_exp
+    n_dec   = -(unc_exp - 1)    # 2 sig figs
 
     if unc > wl and show_upper_bound:
         upper = wl + unc
@@ -215,10 +215,10 @@ def format_wavelength(wl, unc, show_upper_bound=True):
     if unc > 950:
         exp  = math.floor(math.log10(abs(wl)))
         sign = "+" if exp >= 0 else "-"
-        coefficient_str = format_with_uncertainty(wl / 10**exp, unc / 10**exp, n_sig_figs=1)
+        coefficient_str = format_with_uncertainty(wl / 10**exp, unc / 10**exp, n_sig_figs=2)
         return f"{coefficient_str}E{sign}{abs(exp):02d}"
 
-    return format_with_uncertainty(wl, unc, n_sig_figs=1)
+    return format_with_uncertainty(wl, unc, n_sig_figs=2)
 
 
 def format_matrix_element(me, unc, show_upper_bound=True):
@@ -287,7 +287,7 @@ def format_rate_scientific(value, unc, show_upper_bound=True):
 def format_branching_ratio(B, unc, show_upper_bound=True):
     """
     Branching ratio display (dimensionless, in [0, 1]).
-      - 2 sig figs in uncertainty (1 sig fig when unc < 1e-10)
+      - 2 sig figs in uncertainty
       - Primary: decimal, no exceptions
       - When unc > 0 but rounds to zero: shows (0) explicitly
       - When unc > B and show_upper_bound=True: <(B + unc), capped at <1
@@ -298,9 +298,8 @@ def format_branching_ratio(B, unc, show_upper_bound=True):
             upper = unc
             if upper >= 1.0:
                 return "<1"
-            n_sig_z     = 1 if unc < 1e-10 else 2
             upper_exp   = math.floor(math.log10(abs(upper)))
-            upper_n_dec = -(upper_exp - (n_sig_z - 1))
+            upper_n_dec = -(upper_exp - 1)
             return f"<{format(_round_half_up(upper, upper_n_dec), 'f').rstrip('0').rstrip('.')}"
         return "0.0"
 
@@ -310,16 +309,15 @@ def format_branching_ratio(B, unc, show_upper_bound=True):
         val_exp = math.floor(math.log10(abs(B)))
         return format(_round_half_up(B, min(-(val_exp - 1), 15)), 'f')
 
-    n_sig   = 1 if unc < 1e-10 else 2
     unc_exp = math.floor(math.log10(abs(unc)))
-    n_dec   = -(unc_exp - (n_sig - 1))
+    n_dec   = -(unc_exp - 1)    # 2 sig figs
 
     if unc > B and show_upper_bound:
         upper = B + unc
         if upper >= 1.0:
             return "<1"
         upper_exp   = math.floor(math.log10(abs(upper))) if upper > 0 else 0
-        upper_n_dec = -(upper_exp - (n_sig - 1))
+        upper_n_dec = -(upper_exp - 1)
         return f"<{format(_round_half_up(upper, upper_n_dec), 'f').rstrip('0').rstrip('.')}"
 
     if n_dec <= 0:
@@ -328,10 +326,18 @@ def format_branching_ratio(B, unc, show_upper_bound=True):
         u = int(_round_half_up(unc / scale, 0)) * scale
         return f"{v}({u})"
 
-    n_dec   = min(n_dec, 15)
-    val_str = format(_round_half_up(B, n_dec), 'f')
+    # Cap stays within Decimal's 28-digit precision so tiny uncertainties keep 2 digits
+    n_dec   = min(n_dec, 27)
     unit    = 10.0 ** (-n_dec)
     u_int   = int(_round_half_up(unc / unit, 0))
+
+    # Rounding can push u_int to 3 digits (e.g. 0.0999 rounds to 100)
+    while u_int >= 100 and n_dec > 0:
+        n_dec -= 1
+        unit   = 10.0 ** (-n_dec)
+        u_int  = int(_round_half_up(unc / unit, 0))
+
+    val_str = format(_round_half_up(B, n_dec), 'f')
 
     if u_int == 0:
         return f"{val_str}(0)"
@@ -472,7 +478,8 @@ def calculate_transition_rates(energies_file, matrix_elements_file, atom_name):
 
     # Create dataframe and save
     tr_df = pd.DataFrame(transition_rates)
-    output_file = f"{atom_name}_Transition_Rates.csv"
+    suffix = "_only_E1" if "_only_E1" in str(matrix_elements_file) else ""
+    output_file = f"{atom_name}_Transition_Rates{suffix}.csv"
     tr_df.to_csv(output_file, index=False)
     print(f"{output_file} has been written with {len(tr_df)} transitions")
 
@@ -495,9 +502,11 @@ def calculate_lifetimes_and_branching_ratios(tr_file, atom_name):
     print(f"Reading {tr_file}...")
     df = pd.read_csv(tr_file)
 
-    # Open files to write lifetimes and branching ratios
-    filename_lifetimes = atom_name + '_Lifetimes.csv'
-    filename_br_ratios = atom_name + '_Transition_Properties.csv'
+    # Open files to write lifetimes and branching ratios    
+    suffix = "_only_E1" if "_only_E1" in str(tr_file) else ""
+
+    filename_lifetimes = f"{atom_name}_Lifetimes{suffix}.csv"
+    filename_br_ratios = f"{atom_name}_Transition_Properties{suffix}.csv"
 
     lifetimes_df = pd.DataFrame(columns=['state_configuration', 'state_term', 'state_J', 'lifetime', 'lifetime_uncertainty'])
     br_ratios_df = pd.DataFrame(columns=['state_one_configuration', 'state_one_term', 'state_one_J',
@@ -662,7 +671,7 @@ def calculate_lifetimes_and_branching_ratios(tr_file, atom_name):
     return tr_rates, upper_energies, lifetimes
 
 
-def add_display_formats(atom_name, tr_rates=None, upper_energies=None, lifetimes_raw=None, br_cutoff=1e-10):
+def add_display_formats(atom_name, suffix, tr_rates=None, upper_energies=None, lifetimes_raw=None, br_cutoff=1e-10):
     """
     Step 3: Overwrite the display columns in the Error_Check CSVs with
     parenthetical uncertainty notation.
@@ -696,14 +705,16 @@ def add_display_formats(atom_name, tr_rates=None, upper_energies=None, lifetimes
                        1e9
     """
 
-    tr_file        = f"{atom_name}_Transition_Rates.csv"
-    props_file     = f"{atom_name}_Transition_Properties.csv"
-    lifetimes_file = f"{atom_name}_Lifetimes.csv"
     lifetimes_exp  = f"{atom_name}_Lifetimes_Exp.csv"
     energies_file  = f"{atom_name}_Energies.csv"
-    tr_check_out   = f"{atom_name}_Transition_Rates_Error_Check.csv"
-    tr_check_zero_out = f"{atom_name}_Transition_Rates_Error_Check_Zero_BR.csv"
-    lifetimes_out  = f"{atom_name}_Lifetimes_Error_Check.csv"
+
+    tr_file        = f"{atom_name}_Transition_Rates{suffix}.csv"
+    props_file     = f"{atom_name}_Transition_Properties{suffix}.csv"
+    lifetimes_file = f"{atom_name}_Lifetimes{suffix}.csv"
+
+    tr_check_out   = f"{atom_name}_Transition_Rates_Error_Check{suffix}.csv"
+    tr_check_zero_out = f"{atom_name}_Transition_Rates_Error_Check_Zero_BR{suffix}.csv"
+    lifetimes_out  = f"{atom_name}_Lifetimes_Error_Check{suffix}.csv"
 
     print(f"Reading {tr_file}...")
     tr_df = pd.read_csv(tr_file)
@@ -938,7 +949,7 @@ def add_display_formats(atom_name, tr_rates=None, upper_energies=None, lifetimes
 
     if tr_rates is not None and upper_energies is not None and lifetimes_raw is not None:
         lt_lookup = {(lt[0], lt[1], lt[2]): (lt[3], lt[4]) for lt in lifetimes_raw}
-        transitions_file = f"{atom_name}_transitions.txt"
+        transitions_file = f"{atom_name}_transitions{suffix}.txt"
         with open(transitions_file, 'w') as f:
             for config, rates in sorted(tr_rates.items(), key=lambda kv: upper_energies.get(kv[0], 0.0)):
                 configuration = config.split(' ')[0]
@@ -1002,13 +1013,17 @@ def main():
     parser.add_argument('--br-cutoff', type=float, default=1e-10,
                         help='Branching ratio cutoff; transitions below this are excluded from '
                              '{atom}_transitions.txt and moved to the Zero_BR CSV (default: 1e-10)')
+    parser.add_argument('--only-E1', action='store_true') 
     args = parser.parse_args()
     atom_name = args.atom_name
     br_cutoff = args.br_cutoff
+    only_E1 = args.only_E1
 
     # Check if input files exist
     energies_file = f"{atom_name}_Energies.csv"
-    matrix_elements_file = f"{atom_name}_Matrix_Elements_Theory.csv"
+    suffix = "_only_E1" if only_E1 else ""
+    matrix_elements_file = f"{atom_name}_Matrix_Elements_Theory{suffix}.csv"
+
 
     if not os.path.exists(energies_file):
         print(f"Error: {energies_file} not found!")
@@ -1031,7 +1046,7 @@ def main():
 
     # Step 3: Add parenthetical uncertainty display formats and write {atom}_transitions.txt
     print("\nStep 3: Adding parenthetical uncertainty display formats...")
-    add_display_formats(atom_name, tr_rates, upper_energies, lifetimes_raw, br_cutoff)
+    add_display_formats(atom_name, suffix, tr_rates, upper_energies, lifetimes_raw, br_cutoff)
 
     print("\n" + "=" * 60)
     print("Processing complete!")
