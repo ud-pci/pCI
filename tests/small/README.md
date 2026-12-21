@@ -3,6 +3,7 @@
 A small version of `examples/Fe16+` that checks the hfd, bass, pbasc, pconf, and pdtm chain in under a minute.
 It covers E1, M2, and E3 transitions, then g-factors and hyperfine constants of the odd levels.
 It also repeats pconf for each parity in the Emu regime with `Nemu= 100`.
+Finally, it repeats pconf for the odd levels in the CSF basis (`kCSF=1` and `kCSF=2`) and runs pdtm on the `kCSF=2` vectors.
 
 | Parity | Jm | Levels kept | Configurations | Determinants |
 |--------|----|-------------|----------------|--------------|
@@ -33,6 +34,14 @@ The script exits with an error if a program fails, a step takes over 5 minutes, 
 Energies and matrix elements must agree to 1e-6 a.u., g-factors to 2e-5, and rates and hyperfine constants to a fraction of 2e-4.
 Configuration and term labels must match exactly.
 Matrix elements are compared by magnitude, since their overall sign is arbitrary.
+
+## CSF basis
+
+The CSF runs reuse the `odd1` integrals and add `kCSF` to `ci.in`. CSFs already have J = 1, so `run.sh` changes `Kv` from 3 to 4.
+The basis has 1015 CSFs instead of 5419 determinants, below the default `MaxNd0` of 3000, so the whole matrix is diagonalized in the initial approximation.
+They are compared with the determinant references `ref/odd1/pconf.csv`, `ref/tm/tm.csv` and `ref/dm/*.RES`, so they need no reference files of their own.
+If `kCSF` were ignored, `Kv=4` would also give levels of other J, and the comparison would fail.
+The even levels are not repeated, since that run keeps all J and a CSF basis holds only one J.
 
 ## Reference values
 

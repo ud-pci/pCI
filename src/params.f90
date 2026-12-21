@@ -36,6 +36,7 @@ Module params
     Integer :: Ns, Nsp, Nso, Nsu, Ne, Nec, Nc, Nc4, Nd, Nlv, Ndr, Njd, Nst, Ncpt, N_it, Ngaunt, M, Mj, Mrec, Nemu, Ndemu
     Integer :: Kl, Kl4, Klow, Kc, Kv, Kbrt, Kout, Kecp, K_is, Kautobas, Jdel, Nx
     Real(dp) :: Z, H, Gj, gnuc, Rnuc, Qnuc, Cut0, C_is, Am, Jm, Crt4
+    Real(dp) :: Hdrop       ! pconf, kCSF>0: stored |H| <= Hdrop off the diagonal are dropped (CONF.INP Drop=)
 
     ! Spectroscopic orbital labels
     Character(len=1), Parameter, Dimension(9) :: OrbLabels = ['s','p','d','f','g','h','i','k','l']
