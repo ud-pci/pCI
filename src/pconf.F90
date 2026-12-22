@@ -2624,16 +2624,12 @@ Contains
         ! This subroutine prints eigenvalues in increasing order
         Implicit None
 
-        Integer :: j, ist, iter
+        Integer :: j, iter
         Real(kind=type_real) :: dt, del
         Real(kind=type_real), Dimension(Nlv) :: Tk0
-        Character(Len=1), Dimension(10) :: stecp*7
         Character(Len=1), Dimension(4)  :: strsms*6
         Character(Len=1), Dimension(3)  :: strms*3
         Character(Len=512) :: strfmt
-        data stecp/'COULOMB','C+MBPT1','C+MBPT2', &
-                   'GAUNT  ','G+MBPT1','G+MBPT2', &
-                   'BREIT  ','B+MBPT1','B+MBPT2','ECP    '/
         data strsms/'(1-e) ','(2-e) ','(full)','      '/
         data strms/'SMS','NMS',' MS'/
 
@@ -2645,28 +2641,15 @@ Contains
             Write(81,strfmt) ''
         End If
 
-        ist=(Ksig+1)+3*Kbrt          !### stecp(ist) is used for output
         If (K_is == 3) K_sms=4       !### Used for output
-        If (Kecp == 1) ist=7
 
         ! Print line of "=" for top of table
         strfmt = '(A,I3)'
         Write(81,strfmt) 'Davidson Iteration #', iter
-        strfmt = '(4X,63("="))'
+        strfmt = '(1X,80("="))'
         Write(81,strfmt)
 
-        ! If pure CI, print Nc, Nd, Gj
-        If (Ksig*Kdsig == 0) Then
-            strfmt = '(4X,"Energy levels (",A7," Nc=",I7," Nd=",I9,"); Gj =",F7.4, &
-                        /4X,"N",6X,"JTOT",12X,"EV",16X,"ET",9X,"DEL(CM**-1)")'
-            Write(81,strfmt) stecp(ist),Nc,nbas,Gj
-        ! If CI+all-order/CI+MBPT, print E_0, Kexn, Nc, Nd, Gj
-        Else
-            strfmt = '(4X,"Energy levels ",A7,", Sigma(E =",F10.4,") extrapolation var.", &
-                    I2,/4X,"(Nc=",I7," Nd=",I9,"); Gj =",F7.4,/4X,"N",6X,"JTOT",12X, &
-                    "EV",16X,"ET",9X,"DEL(CM**-1)")'
-            Write(81,strfmt) stecp(ist),E_0,Kexn,Nc,nbas,Gj
-        End If
+        Call WriteLevelsHeader(81)
 
         If (C_is /= 0.d0) Then
             If (K_is == 1) Then
@@ -2679,7 +2662,7 @@ Contains
         End If
 
         ! Print line of "-" to close header
-        strfmt = '(4X,63("-"))'
+        strfmt = '(1X,80("-"))'
         Write(81,strfmt)
 
         ! For each energy level, print the following:
@@ -2696,7 +2679,7 @@ Contains
         End Do
 
         ! Print line of "=" for bottom of table
-        strfmt = '(4X,63("="))'
+        strfmt = '(1X,80("="))'
         Write(81,strfmt)
         Close(81)
     End Subroutine PrintEnergiesDvdsn
@@ -3533,59 +3516,64 @@ Contains
         Return
     End Function Plus_j
 
+    Subroutine WriteLevelsHeader(iu)
+        ! Header of the final energy level table.
+        ! Column labels are right-aligned over the row format (3X,I3,F14.9,F14.8,F18.6,F15.2).
+        Implicit None
+
+        Integer, Intent(In) :: iu
+        Integer :: i, k
+        Character(Len=16) :: title
+        Character(Len=7)  :: sint
+        Character(Len=7), Dimension(3) :: stint = [Character(Len=7) :: 'COULOMB', 'GAUNT', 'BREIT']
+        Character(Len=3), Dimension(3) :: stpt  = [Character(Len=3) :: 'NO', '1e', 'YES']
+        Character(Len=3), Dimension(4) :: stsym = [Character(Len=3) :: 'NO', 'Gj', 'Prj', 'CSF']
+
+        ! System name from the 16-character input field
+        Do i = 1, 16
+            title(i:i) = name(i)
+        End Do
+
+        ! Symmetry used to select levels
+        k = 1
+        If (Gj /= 0.d0) k = 2
+        If (K_prj /= 0) k = 3
+        If (kCSF /= 0)  k = 4
+
+        sint = stint(Kbrt+1)
+        If (Kecp == 1) sint = 'ECP'
+
+        If (kCSF > 0) Then
+            Write(iu,'(1X,"Energy levels for ",A," (Nc=",I7," Nd=",I9," Ncsf=",I9," Nemu=",I7,")")') &
+                Trim(Adjustl(title)), Nc, Nd, nbas, Nemu
+        Else
+            Write(iu,'(1X,"Energy levels for ",A," (Nc=",I7," Nd=",I9," Nemu=",I7,")")') &
+                Trim(Adjustl(title)), Nc, Nd, Nemu
+        End If
+        Write(iu,'(1X,"Interaction: ",A,"; Effective integrals: ",A,"; Symmetry: ",A,"; Gj =",F7.4)') &
+            Trim(sint), Trim(stpt(Ksig+1)), Trim(stsym(k)), Gj
+        If (Ksig*Kdsig /= 0) Write(iu,'(1X,"Sigma(E =",F10.4,") extrapolation var.",I2)') E_0, Kexn
+        Write(iu,'(5X,"N",10X,"JTOT",12X,"EV",16X,"ET",4X,"DEL(CM**-1)")')
+    End Subroutine WriteLevelsHeader
+
     Subroutine PrintEnergies
         ! This subroutine prints eigenvalues in increasing order
         Implicit None
 
-        Integer :: j, k, ist
+        Integer :: j
         Real(kind=type_real) :: dt, del
-        Character(Len=1), Dimension(10) :: stecp*7
         Character(Len=1), Dimension(4)  :: strsms*6
-        Character(Len=1), Dimension(3)  :: strms*3, stpt*3, stint*7
-        Character(Len=1), Dimension(4)  :: stsym*3
+        Character(Len=1), Dimension(3)  :: strms*3
         Character(Len=512) :: strfmt
-        data stecp/'COULOMB','C+MBPT1','C+MBPT2', &
-                   'GAUNT  ','G+MBPT1','G+MBPT2', &
-                   'BREIT  ','B+MBPT1','B+MBPT2','ECP    '/
         data strsms/'(1-e) ','(2-e) ','(full)','      '/
         data strms/'SMS','NMS',' MS'/
-        data stint/'COULOMB','GAUNT  ','BREIT  '/
-        data stpt/' NO',' 1e','YES'/
-        data stsym/' NO',' Gj','Prj','CSF'/
-
 
         ! Print line of "=" for top of table
         strfmt = '(1X,80("="))'
         Write( 6,strfmt)
         Write(11,strfmt)
-        k=1
-        If (Gj /= 0.d0) k=2
-        If (K_prj /= 0) k=3
-        If (kCSF /= 0)  k=4
-
-        ist = (Ksig+1) + 3*Kbrt
-        If (Kecp == 1) ist = 7
-
-        If (kCSF > 0) Then
-            strfmt = '(" Energy levels for ",16A1," (Nc=",I7," Nd=",I9," nbas=", &
-                        I9," Nemu=",I7,")",/" Interaction: ",A7,"; Effective integrals: ",A3, &
-                        "; Symmetry: ",A3,/"  N",9X,"JTOT",12X,"EV",15X,"ET",8X,"DEL(CM**-1)")'
-            Write( 6,strfmt) name,Nc,Nd,nbas,Nemu,stint(kbrt+1),stpt(ksig+1),stsym(k)
-            Write(11,strfmt) name,Nc,Nd,nbas,Nemu,stint(kbrt+1),stpt(ksig+1),stsym(k)
-        Else If (Ksig*Kdsig == 0) Then
-            ! Pure CI: print Nc, Nd, Gj
-            strfmt = '(4X,"Energy levels (",A7," Nc=",I7," Nd=",I9," Nemu=",I7,"); Gj =",F7.4, &
-                        /4X,"N",6X,"JTOT",12X,"EV",16X,"ET",9X,"DEL(CM**-1)")'
-            Write( 6,strfmt) stecp(ist),Nc,Nd,Nemu,Gj
-            Write(11,strfmt) stecp(ist),Nc,Nd,Nemu,Gj
-        Else
-            ! CI+all-order/CI+MBPT: print E_0, Kexn, Nc, Nd, Gj
-            strfmt = '(4X,"Energy levels ",A7,", Sigma(E =",F10.4,") extrapolation var.", &
-                    I2,/4X,"(Nc=",I7," Nd=",I9," Nemu=",I7,"); Gj =",F7.4,/4X,"N",6X,"JTOT",12X, &
-                    "EV",16X,"ET",9X,"DEL(CM**-1)")'
-            Write( 6,strfmt) stecp(ist),E_0,Kexn,Nc,Nd,Nemu,Gj
-            Write(11,strfmt) stecp(ist),E_0,Kexn,Nc,Nd,Nemu,Gj
-        End If
+        Call WriteLevelsHeader(6)
+        Call WriteLevelsHeader(11)
 
         If (C_is /= 0.d0) Then
             If (K_is == 1) Then
